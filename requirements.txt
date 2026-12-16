@@ -1,0 +1,4 @@
+starlette>=0.45,<2
+uvicorn>=0.34,<1
+av>=14,<20
+numpy>=2,<3

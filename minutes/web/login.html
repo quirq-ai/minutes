@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in to Minutes · quirq</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#09090b">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="door">
+<main class="rail">
+  <h1 class="brand"><img src="/quirq.svg" alt="quirq" width="57" height="23">Minutes</h1>
+  <p class="alert" role="alert">{message}</p>
+  <form id="login" method="post" action="/login">
+    <input type="text" name="username" value="minutes" autocomplete="username" hidden>
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+    <button class="primary">Sign in</button>
+  </form>
+</main>
+</body>
+</html>

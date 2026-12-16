@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Minutes · quirq</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#09090b">
+<link rel="preload" href="/geist.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body data-state="idle">
+
+<aside class="rail" aria-label="Recorder">
+  <a class="brand" href="#/"><img src="/quirq.svg" alt="quirq" width="57" height="23">Minutes</a>
+
+  <section id="start">
+    <h2>Record</h2>
+    <div class="modes" id="modes"></div>
+    <p class="guide" id="start-guide" role="status" hidden></p>
+    <p class="alert" id="start-error" role="alert" hidden></p>
+    <details class="options">
+      <summary>Options</summary>
+      <label>Microphone <select id="mic"></select></label>
+      <label>Camera <select id="camera"></select></label>
+      <label>Video quality <select id="quality"></select></label>
+      <p class="hint" id="quality-hint"></p>
+      <label class="check"><input type="checkbox" id="call-video"> Also record the screen during calls</label>
+      <div id="speech" hidden>
+        <label class="check"><input type="checkbox" id="transcribe"> Transcribe new recordings</label>
+        <label>Speech model <select id="model"></select></label>
+        <label>Spoken language <select id="language"></select></label>
+        <p class="hint" id="speech-hint"></p>
+      </div>
+    </details>
+  </section>
+
+  <section id="ask" role="alertdialog" aria-labelledby="ask-title" hidden>
+    <h2 id="ask-title">The other side won’t be heard</h2>
+    <p id="ask-text"></p>
+    <button class="primary" data-answer="retry">Share again</button>
+    <button data-answer="go">Record only my microphone</button>
+    <button class="quiet" data-answer="cancel">Cancel</button>
+  </section>
+
+  <section id="live" hidden>
+    <input id="live-title" aria-label="Title" maxlength="200" autocomplete="off">
+    <div class="clock"><span class="dot" aria-hidden="true"></span><span id="time" role="timer">0:00</span><span id="live-state" role="status"></span></div>
+    <video id="preview" muted playsinline hidden></video>
+    <div id="meters"></div>
+    <div id="notices" role="alert"></div>
+    <div class="controls">
+      <button class="stop" id="stop">Stop and save</button>
+      <button id="pause">Pause</button>
+    </div>
+    <div class="notes-head"><label for="live-notes">Notes</label><button class="quiet" id="mark" title="Add the current time to your notes">Mark this moment</button></div>
+    <textarea id="live-notes" placeholder="Type as you go. Marked moments become links you can jump to."></textarea>
+  </section>
+
+  <footer>
+    <p id="saved" hidden></p>
+    <div id="idle-foot">
+      <button id="import">Add audio or video files</button>
+      <input type="file" id="files" accept="audio/*,video/*,.mkv" multiple hidden>
+      <p id="disk"></p>
+      <form method="post" action="/logout" id="sign-out" hidden><button class="quiet">Sign out</button></form>
+      <p class="by"><a href="https://quirq.ai" target="_blank" rel="noopener">Made by quirq</a> · <a href="https://github.com/quirq-ai/minutes" target="_blank" rel="noopener">Source code</a></p>
+    </div>
+  </footer>
+</aside>
+
+<main id="main" tabindex="-1"></main>
+<div id="drop" hidden><p>Drop to add to your recordings</p></div>
+<dialog id="confirm"><form method="dialog"><h2></h2><p></p><div class="controls"><button value="no">Keep it</button><button class="danger" value="yes"></button></div></form></dialog>
+<div id="toast" role="status"></div>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

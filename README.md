@@ -1,0 +1,122 @@
+# Minutes
+
+**Records your meetings and writes down what was said, on your own computer. By [quirq](https://quirq.ai).**
+
+Minutes records calls, screen workflows, voice notes and camera video, then turns the speech into a transcript. It runs in your browser, but there is no account and no cloud: the page only talks to a small program on the same machine, and the speech model runs there too.
+
+![A recording in Minutes, with its waveform, notes and transcript](docs/recording.png)
+
+- **Keeps you and the other side apart.** Each is recorded on its own track, so the transcript knows who spoke.
+- **Doesn't lose recordings.** Sound and picture are saved every second, and survive a closed tab, a crash or a lost connection.
+- **Transcripts in many languages**, with search across all of them. Click a line to hear it.
+- **Ordinary files.** Everything is in one folder you can back up, move or open in other apps.
+- **Windows, Mac or a server**, from the same code.
+
+## Start it
+
+You need [Python 3.10 or newer](https://www.python.org/downloads/) and Chrome or Edge. [Download this repository](https://github.com/quirq-ai/minutes/archive/refs/heads/main.zip) and unpack it, or clone it. Then:
+
+- **Windows:** double-click `Minutes.cmd`
+- **Mac:** run `bash Minutes.command` in Terminal from this folder
+
+The first start sets itself up, which takes a few minutes. After that Minutes opens at <http://localhost:8710>. Keep its window open while you use it. To get it as its own app window, choose *Install Minutes* in the browser's address bar.
+
+## Record
+
+| | What it records |
+|---|---|
+| **Call** | Your microphone and the computer's sound, kept as separate tracks |
+| **Screen** | Your screen, your microphone and the computer's sound. *Stop sharing* also saves it |
+| **Voice** | Your microphone |
+| **Camera** | Your camera and microphone |
+
+**For calls, turn on the audio switch in the browser's share dialog.** Without it only your side is recorded; Minutes warns you and lets you share again.
+
+| Your call is in | Pick in the dialog |
+|---|---|
+| Zoom, Teams or another app, on Windows | Entire Screen, with system audio on |
+| Zoom, Teams or another app, on a Mac | Entire Screen, with system audio on (recent Chrome, macOS 14.2 or later) |
+| A browser tab, on either | That tab, with tab audio on |
+
+Headphones give the cleanest separation between you and the other side. Muting yourself in the call does not mute Minutes; use *Mute* in Minutes for that. Let people know when you record them.
+
+You can also add existing audio or video files with the button or by dropping them on the page.
+
+## Transcripts
+
+Choose **Transcribe** on a recording. The first time, Minutes downloads a speech model from Hugging Face; nothing of yours is sent. From then on new recordings are transcribed by themselves, unless you turn that off under *Options*.
+
+| Speech model | Download | Memory | An hour-long call takes about |
+|---|---|---|---|
+| **Best** (Whisper large-v3-turbo) | 1.6 GB | 2 GB | 1 minute on an RTX 4090, 20 minutes on 8 threads of a fast desktop processor |
+| **Light** (Whisper small) | 0.5 GB | 0.8 GB | 8 minutes on 8 threads, 15 minutes on one fast core |
+
+- Minutes picks *Best* on a computer with six or more processor threads and *Light* below that. Change it under *Options*.
+- The language is detected. If it guesses wrong, set it under *Options*, or for one recording with *Transcribe again*.
+- In calls and screen recordings, lines are marked *You* and *Other side* or *Computer*. Several people on the other side are not told apart.
+- Transcribing waits while anything is being recorded, so it can't disturb a recording.
+- Transcripts contain mistakes, above all in names and when people talk over each other. Check the recording before you rely on one.
+
+**NVIDIA cards on Windows or Linux:** add the library they need, about 0.6 GB, and Minutes uses the card whenever 3 GB of its memory is free:
+
+```
+.venv\Scripts\python -m pip install nvidia-cublas-cu12
+```
+
+**Hindi and English mixed:** [Whisper-Hindi2Hinglish-Apex](https://huggingface.co/Oriserve/Whisper-Hindi2Hinglish-Apex) writes both in Roman letters. Convert it once, and it appears in the list of models:
+
+```
+pip install ctranslate2 transformers torch
+ct2-transformers-converter --model Oriserve/Whisper-Hindi2Hinglish-Apex --quantization float16 --output_dir data/models/hinglish --copy_files tokenizer.json preprocessor_config.json
+```
+
+## What happens to your recordings
+
+- Sound and picture are written to disk every second while you record.
+- If the tab or browser closes, what was recorded is saved anyway, within about three minutes.
+- If Minutes itself stops, the open tab holds the recording. Start Minutes again and it carries on.
+- The computer is kept from going to sleep by itself while recording.
+
+Everything is in the `data` folder, one folder per recording, as ordinary files:
+
+| File | |
+|---|---|
+| `media.m4a` / `media.webm` | The recording (added files keep their own format) |
+| `tracks.webm` | Calls and screens: left is you, right is the computer |
+| `transcript.txt` / `transcript.json` | The transcript, for reading and for other programs |
+| `share.mp4` | Appears if you choose *Convert to MP4* |
+| `meta.json` | Title, date and notes |
+
+To keep recordings elsewhere, set `MINUTES_DATA` to a folder, or start with `--data <folder>`. Back up or move that folder and you have everything. Speech models go in its `models` folder, or wherever `MINUTES_MODELS` points.
+
+## On a server
+
+The `Dockerfile` runs Minutes for use from anywhere, behind one password. Recordings made there are stored on the server, not on your computer, and the two libraries stay separate.
+
+- Set `MINUTES_PASSWORD` to at least 10 characters. Until then nothing opens. Changing it signs every browser out.
+- Mount a disk at `/data`, or recordings are lost with the container.
+- It listens on port 3000, `/healthz` says whether it's up, and it needs HTTPS in front: browsers only record on secure pages.
+- One processor core and 2 GB of memory are enough for recording and the *Light* speech model.
+
+While you record, pieces are sent every second. If the connection drops, or the server restarts, the open tab keeps the recording and sends the rest afterwards. Phones can record voice and camera, but not calls or screens.
+
+On [XO Launchpad](https://app.xo.builders), build with `docker build --platform linux/amd64` and push to the app's repository as `latest`, which also deploys it.
+
+## For developers
+
+Python with Starlette and PyAV, and plain JavaScript with no build step.
+
+| | |
+|---|---|
+| `minutes/web/recorder.js` | Captures in the browser and sends pieces every second |
+| `minutes/store.py` | Writes them to disk |
+| `minutes/media.py` | Turns a capture into finished files, in its own process |
+| `minutes/listen.py` | Turns speech into text, in its own process |
+| `minutes/transcripts.py` | Speech models, and the queue of recordings to transcribe |
+| `minutes/access.py` | Decides who gets in |
+
+Run the tests inside the environment with `python -m unittest`. `MINUTES_SPEECH=1 python -m unittest tests.test_speech` also tries the real speech model.
+
+## Licence
+
+[MIT](LICENSE). The quirq name and wordmark are not covered by it; see [third-party notices](THIRD_PARTY_NOTICES.md) for the font, libraries and speech models.

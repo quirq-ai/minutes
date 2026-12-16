@@ -1,0 +1,68 @@
+name: Tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+        python: ["3.12"]
+        include:
+          - { os: ubuntu-latest, python: "3.10" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements.txt -r requirements-transcripts.txt
+      - run: python -m unittest
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq espeak-ng
+      - name: From speech to transcript, with the real model
+        run: python -m unittest tests.test_speech
+        env:
+          MINUTES_SPEECH: "1"
+          MINUTES_MODELS: ${{ runner.temp }}/models
+          PYTHONIOENCODING: utf-8
+      - name: First start, the way people start it
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            cmd //c Minutes.cmd --no-browser < /dev/null &
+          else
+            bash Minutes.command --no-browser < /dev/null &
+          fi
+          for i in $(seq 1 300); do curl -sf http://localhost:8710/api/ping && break; sleep 1; done
+          curl -sf http://localhost:8710/api/settings | grep '"installed":true' > /dev/null
+          curl -sf http://localhost:8710/ | grep quirq.svg > /dev/null
+
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t minutes .
+      - name: Starts, and stays shut without the password
+        run: |
+          docker run -d --name minutes --cpus 1 --memory 2g -p 3000:3000 -v minutes:/data -e MINUTES_PASSWORD="$(openssl rand -hex 12)" minutes
+          for i in $(seq 1 30); do curl -sf http://localhost:3000/healthz && break; sleep 1; done
+          for i in $(seq 1 30); do [ "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/api/recordings)" = 401 ] && break; sleep 1; done
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/api/recordings)" = 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/quirq.svg)" = 200
+          test "$(docker exec minutes stat -c %u /proc/1)" = 10001  # not root
+          docker exec minutes python -c "import faster_whisper"
+          docker logs minutes
