@@ -19,7 +19,7 @@ from pathlib import Path
 import av
 import numpy as np
 
-from .media import Progress, decode, first, packets, say
+from .media import Progress, decode, first, open_media, packets, say
 from .transcripts import cores
 
 RATE = 16000
@@ -46,7 +46,7 @@ def sound(path, split):
     silence = np.zeros((2 if split else 1, RATE), np.float32)
 
     def pieces():
-        with av.open(str(path)) as src:
+        with open_media(path) as src:
             for p in packets(src, first(src, "audio")):
                 for frame in decode(p):
                     at = None if frame.time is None else int(frame.time * RATE)
@@ -253,5 +253,5 @@ if __name__ == "__main__":
     try:
         say(result=listen(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]))
     except MemoryError:
-        say(error="There wasn’t enough memory. Try the light speech model.")
+        say(error="There wasn’t enough memory. A lighter speech model needs less.")
         sys.exit(1)

@@ -1,11 +1,10 @@
-"""Background work: one job at a time, each in its own low-priority process."""
+"""Background work: saving and converting recordings, each job in its own low-priority process."""
 import json
-import queue
 import threading
 import time
 
 from .awake import keep_awake
-from .work import start
+from .work import Line, start
 
 LOST_AFTER = 150  # seconds of silence before a recording is saved without its tab
 
@@ -13,20 +12,23 @@ LOST_AFTER = 150  # seconds of silence before a recording is saved without its t
 class Jobs:
     def __init__(self, store):
         self.store = store
-        self.queue = queue.Queue()
+        # Saving what was just recorded takes seconds and never waits behind a long conversion.
+        self.lines = {"quick": Line(), "slow": Line()}
+        self.running = {}  # line -> (recording id, process)
         self.progress = {}  # recording id -> {"task", "progress"}
-        self.current = None  # (recording id, process)
         self.before_save = self.after_save = lambda rid: None
         for m in store.all():  # finish what an earlier run left half done
             if m["status"] == "saving":
                 self.add(m["id"], "save")
-        threading.Thread(target=self._work, daemon=True).start()
+        for line in self.lines:
+            threading.Thread(target=self._work, args=(line,), daemon=True).start()
         threading.Thread(target=self._housekeeping, daemon=True).start()
 
     def add(self, rid, task):
-        if rid not in self.progress:
+        m = self.store.get(rid)
+        if m and rid not in self.progress:
             self.progress[rid] = {"task": task, "progress": 0}
-            self.queue.put((rid, task))
+            self.lines["quick" if task == "save" and m["kind"] != "import" else "slow"].put(m.get("owner"), (rid, task))
 
     def finish(self, rid, was="recording", recovered=False, **fields):
         """Stop taking data for this recording and turn it into a proper file."""
@@ -34,21 +36,21 @@ class Jobs:
             self.add(rid, "save")
 
     def cancel(self, rid):
-        job = self.current
-        if job and job[0] == rid:
-            job[1].kill()
-            job[1].wait()
+        for job in list(self.running.values()):
+            if job[0] == rid:
+                job[1].kill()
+                job[1].wait()
 
-    def _work(self):
+    def _work(self, line):
         while True:
-            rid, task = self.queue.get()
+            rid, task = self.lines[line].get()
             try:
-                self._run(rid, task)
+                self._run(line, rid, task)
             except Exception as e:
                 print(f"{task} failed for {rid}: {e!r}")
                 self._failed(rid, task, "Something went wrong while saving.")
             finally:
-                self.current = None
+                self.running.pop(line, None)
                 self.progress.pop(rid, None)
             m = self.store.get(rid)
             if m and m["status"] == "saving":  # stopped again while the last save was finishing
@@ -61,7 +63,7 @@ class Jobs:
         elif self.store.get(rid):
             self.store.update(rid, share_error=message)
 
-    def _run(self, rid, task):
+    def _run(self, line, rid, task):
         if not self.store.get(rid):
             return
         if task == "save":
@@ -72,9 +74,9 @@ class Jobs:
         with open(folder / "log.txt", "a", encoding="utf-8") as log:
             result, error = None, None
             with start("media", task, folder.resolve(), log=log) as p:
-                self.current = (rid, p)
-                for line in p.stdout:
-                    msg = json.loads(line)
+                self.running[line] = (rid, p)
+                for said in p.stdout:
+                    msg = json.loads(said)
                     if "progress" in msg:
                         self.progress[rid]["progress"] = msg["progress"]
                     result, error = msg.get("result", result), msg.get("error", error)

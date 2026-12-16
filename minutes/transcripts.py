@@ -3,7 +3,6 @@ import hashlib
 import importlib.util
 import json
 import os
-import queue
 import shutil
 import ssl
 import sys
@@ -12,7 +11,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from .work import start
+from .work import Line, start
 
 # Exact versions, checked after downloading. "language" is for models that only take one.
 MODELS = {
@@ -43,6 +42,7 @@ LANGUAGES = {
     "es": "Spanish", "ta": "Tamil", "te": "Telugu", "tr": "Turkish", "uk": "Ukrainian", "ur": "Urdu", "vi": "Vietnamese"}
 SOURCE = "https://huggingface.co"
 SPARE = 300 * 1024 * 1024  # disk space to leave for recordings
+LONGEST = 4 * 3600  # seconds; on a server, longer recordings would keep everyone else waiting
 
 
 class Problem(Exception):
@@ -66,15 +66,12 @@ class Transcripts:
     def __init__(self, store, jobs, data, hosted=False):
         self.store, self.jobs = store, jobs
         self.models = Path(os.environ.get("MINUTES_MODELS") or Path(data) / "models")
-        self.file = Path(data) / "settings.json"
-        self.settings = {"transcribe": True, "model": "turbo" if cores() >= 6 and not hosted else "small", "language": "auto"}
-        try:
-            saved = json.loads(self.file.read_text("utf-8"))
-            self.settings.update({k: saved[k] for k in self.settings if k in saved})
-        except (OSError, ValueError):
-            pass
+        self.data, self.hosted = Path(data), hosted
+        # On a server everyone shares the machine, so whoever runs it picks the model.
+        chosen = os.environ.get("MINUTES_MODEL")
+        self.model = chosen if chosen in MODELS else "turbo" if cores() >= 6 and not hosted else "small"
         self.steps = {}  # recording id -> {"step", "progress"}
-        self.queue = queue.Queue()
+        self.line = Line()
         self.current = None  # (recording id, process)
         self.texts = {}  # recording id -> (file time, lines), for searching
         for m in reversed(store.all()):
@@ -100,40 +97,61 @@ class Transcripts:
     def here(self, model):
         return (self.models / model / "model.bin").exists()
 
-    def view(self):
-        return {**self.settings, "installed": self.installed(), "missing": self.missing(), "languages": LANGUAGES, "models": [
+    def offers(self, model, language="auto"):
+        return model in MODELS and language in LANGUAGES and (not self.hosted or model == self.model)
+
+    def _file(self, owner):
+        return self.data / "settings" / f"{owner}.json" if owner else self.data / "settings.json"
+
+    def settings(self, owner=None):
+        found = {"transcribe": True, "model": self.model, "language": "auto"}
+        try:
+            saved = json.loads(self._file(owner).read_text("utf-8"))
+            found.update({k: saved[k] for k in found if k in saved})
+        except (OSError, ValueError):
+            pass
+        return found if self.offers(found["model"]) else {**found, "model": self.model}
+
+    def view(self, owner=None):
+        return {**self.settings(owner), "installed": self.installed(), "missing": self.missing(), "languages": LANGUAGES, "models": [
             {"id": k, "name": m["name"], "about": m["about"], "here": self.here(k), "language": m.get("language"),
              "size": sum(size for size, _ in m.get("files", {}).values())}
-            for k, m in MODELS.items() if "files" in m or self.here(k)]}
+            for k, m in MODELS.items() if self.offers(k) and ("files" in m or self.here(k))]}
 
-    def choose(self, body):
-        if body.get("model", "small") not in MODELS or body.get("language", "auto") not in LANGUAGES:
+    def choose(self, body, owner=None):
+        new = {**self.settings(owner), **{k: body[k] for k in ("model", "language") if k in body}}
+        if not self.offers(new["model"], new["language"]):
             raise ValueError
-        self.settings.update({k: body[k] for k in ("model", "language") if k in body})
-        if "transcribe" in body:
-            self.settings["transcribe"] = bool(body["transcribe"])
-        tmp = self.file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.settings, indent=1), "utf-8")
-        tmp.replace(self.file)
+        new["transcribe"] = bool(body.get("transcribe", new["transcribe"]))
+        file = self._file(owner)
+        file.parent.mkdir(exist_ok=True)
+        tmp = file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(new, indent=1), "utf-8")
+        tmp.replace(file)
 
     # -------------------------------------------------------------- what to do
     def saved(self, rid):
         """A recording was just saved. A model is never downloaded unasked, so the first transcript is by hand."""
         m = self.store.get(rid)
-        if m and m.get("transcript"):  # the tab came back and added to it, so the old transcript is out of date
+        if not m:
+            return
+        wish = self.settings(m.get("owner"))
+        if m.get("transcript"):  # the tab came back and added to it, so the old transcript is out of date
             self.add(rid, **m.get("transcript_with", {}))
-        elif self.settings["transcribe"] and self.installed() and self.here(self.settings["model"]):
+        elif wish["transcribe"] and self.installed() and self.here(wish["model"]):
             self.add(rid)
 
     def add(self, rid, **choice):
-        choice = {"model": self.settings["model"], "language": self.settings["language"], **choice}
+        m = self.store.get(rid)
+        wish = self.settings(m.get("owner") if m else None)
+        choice = {"model": wish["model"], "language": wish["language"], **choice}
         if self.store.update(rid, only_if="ready", transcript="wanted", transcript_error=None, transcript_with=choice):
             self._line_up(rid)
 
     def _line_up(self, rid):
         if rid not in self.steps:
             self.steps[rid] = {"step": "waiting", "progress": 0}
-            self.queue.put(rid)
+            self.line.put((self.store.get(rid) or {}).get("owner"), rid)
 
     def stop(self, rid):
         """Stop, or never start. An earlier transcript stays."""
@@ -151,7 +169,7 @@ class Transcripts:
 
     def _work(self):
         while True:
-            rid = self.queue.get()
+            rid = self.line.get()
             try:
                 if self.wanted(rid):
                     self._run(rid, self.store.get(rid))
@@ -168,10 +186,11 @@ class Transcripts:
                 self._line_up(rid)
 
     def _hold(self, rid):
-        """Recording and saving come first."""
+        """Recording and saving come first. On a server, recording happens on other people's computers,
+        and somebody is always at it, so there only saving does."""
         step = self.steps[rid]
         before = dict(step)
-        while self.wanted(rid) and (self.store.recording() or self.jobs.current):
+        while self.wanted(rid) and ("quick" in self.jobs.running or not self.hosted and (self.store.recording() or self.jobs.running)):
             step["step"] = "waiting"
             time.sleep(0.5)
         step.update(before)
@@ -179,7 +198,11 @@ class Transcripts:
     def _run(self, rid, m):
         if not self.installed():
             raise Problem(self.missing())
+        if self.hosted and m["duration"] > LONGEST:
+            raise Problem(f"Recordings longer than {LONGEST // 3600} hours can’t be transcribed on this server.")
         choice, step, folder = m["transcript_with"], self.steps[rid], self.store.folder(rid)
+        if not self.offers(choice["model"]):
+            choice = {**choice, "model": self.model}
         model = MODELS[choice["model"]]
         if not self.here(choice["model"]):
             step.update(step="model", progress=0)
@@ -213,7 +236,7 @@ class Transcripts:
             return
         if result is None:
             # Killed from outside almost always means the machine ran out of memory.
-            raise Problem(error or ("There wasn’t enough memory. Try the light speech model." if p.returncode == -9
+            raise Problem(error or ("There wasn’t enough memory. A lighter speech model needs less." if p.returncode == -9
                                     else "Something went wrong while transcribing."))
         self.store.update(rid, only_if="ready", transcript="ready" if result["count"] else "empty", transcript_language=result["language"])
         print(f"Transcribed {m['duration']:.0f} s of sound in {time.monotonic() - began - held:.0f} s on {result['on']}", flush=True)
@@ -264,10 +287,10 @@ class Transcripts:
         part.replace(folder)
 
     # -------------------------------------------------------------- searching
-    def search(self, text):
+    def search(self, text, owner=None):
         """The first line that matches, for every recording that has one."""
         text, found = text.casefold().strip(), {}
-        for m in self.store.all() if text else []:
+        for m in self.store.all(owner) if text else []:
             path = self.store.folder(m["id"]) / "transcript.json"
             try:
                 changed = path.stat().st_mtime_ns

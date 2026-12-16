@@ -144,7 +144,7 @@ class Queue(Case):
         t.choose({"model": "small", "transcribe": False})
         t.saved(rid)
         self.assertIsNone(self.state(rid))
-        self.assertFalse(Transcripts(self.store, self.jobs, self.tmp.name).settings["transcribe"])  # remembered
+        self.assertFalse(Transcripts(self.store, self.jobs, self.tmp.name).settings()["transcribe"])  # remembered
 
     def test_recording_always_goes_first(self):
         t, (rid, _), (live, _) = self.make(), self.ready(), self.new()
@@ -279,8 +279,8 @@ class Limits(Case):
 
     def test_a_server_starts_with_the_light_model(self):
         with mock.patch.object(transcripts, "cores", lambda: 32):
-            self.assertEqual(Transcripts(self.store, Jobs(self.store), self.tmp.name, hosted=True).settings["model"], "small")
-            self.assertEqual(Transcripts(self.store, Jobs(self.store), self.tmp.name).settings["model"], "turbo")
+            self.assertEqual(Transcripts(self.store, Jobs(self.store), self.tmp.name, hosted=True).settings()["model"], "small")
+            self.assertEqual(Transcripts(self.store, Jobs(self.store), self.tmp.name).settings()["model"], "turbo")
 
 
 class Asking(Case):

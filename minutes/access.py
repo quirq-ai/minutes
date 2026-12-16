@@ -1,18 +1,21 @@
 """Who may talk to Minutes.
 
 On your own computer (LocalOnly) that is the app's own page and nothing else.
-On a server (SignIn) it is whoever knows the password.
+On a server (SignIn) it is people who signed in with Clerk, each with their own recordings.
 """
-import hashlib
 import hmac
 import html
+import json
 import secrets
 import time
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
+
+from .accounts import Refused, Unreachable
 
 WEB = Path(__file__).parent / "web"
 HEADERS = [
@@ -35,10 +38,20 @@ def from_elsewhere(headers, path, pages=("/",)):
             or (headers.get("sec-fetch-site") == "cross-site" and path not in pages))
 
 
+def clerk_headers(host):
+    """The sign-in page alone may also load Clerk, and the bot check Clerk uses."""
+    robots, guard = "https://challenges.cloudflare.com", "https://*.protect.clerk.com"
+    policy = (f"default-src 'self'; script-src 'self' https://{host} {robots} {guard}; connect-src 'self' https://{host} {guard}:*; "
+              f"img-src 'self' data: https://img.clerk.com; worker-src 'self' blob:; frame-src {robots} {guard}; "
+              "style-src 'self' 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+    return {b"content-security-policy": policy.encode(), b"referrer-policy": b"strict-origin-when-cross-origin"}
+
+
 def secured(send, *extra):
     async def wrapped(message):
         if message["type"] == "http.response.start":
-            message["headers"] = [*message["headers"], *HEADERS, *extra]
+            own = {k.lower() for k, _ in message["headers"]}
+            message["headers"] = [*message["headers"], *(h for h in HEADERS if h[0] not in own), *extra]
             if not any(k.lower() == b"cache-control" for k, _ in message["headers"]):
                 message["headers"].append((b"cache-control", b"no-cache"))
         await send(message)
@@ -67,79 +80,81 @@ class LocalOnly:
 
 
 class SignIn:
-    """One password in front of everything. Without a password set, nothing opens at all."""
+    """Lets people in who signed in with Clerk, and tells the app who is asking.
+
+    The recorder sends a piece every second, for hours. So that this never waits for Clerk,
+    Minutes hands out its own cookie once Clerk has vouched for somebody.
+    """
 
     COOKIE = "__Host-minutes"
     LASTS = 30 * 86400
-    SHORTEST = 10
-    TRIES = 10  # wrong passwords a minute, from everyone together
-    OPEN = {"/style.css", "/icon.svg", "/quirq.svg", "/geist.woff2", "/manifest.webmanifest"}
+    OPEN = {"/style.css", "/icon.svg", "/quirq.svg", "/geist.woff2", "/manifest.webmanifest", "/login.js"}
 
-    def __init__(self, app, password, data):
-        self.app = app
-        self.password = password
-        self.wrong = []
-        salt = Path(data) / "secret"
-        if not salt.exists():
-            salt.parent.mkdir(parents=True, exist_ok=True)
-            salt.touch(0o600)
-            salt.write_bytes(secrets.token_bytes(32))
-        # Built from the password, so changing it signs every browser out.
-        self.key = hashlib.scrypt(password.encode(), salt=salt.read_bytes(), n=2 ** 14, r=8, p=1)
+    def __init__(self, app, accounts, data, signed_in=lambda person: None):
+        self.app, self.accounts, self.signed_in = app, accounts, signed_in
+        secret = Path(data) / "secret"
+        if not secret.exists():
+            secret.parent.mkdir(parents=True, exist_ok=True)
+            secret.touch(0o600)
+            secret.write_bytes(secrets.token_bytes(32))
+        self.key = hmac.digest(secret.read_bytes(), b"signed in with clerk", "sha256")
 
-    @property
-    def locked(self):
-        if not self.password:
-            return "Minutes has no password yet. Add MINUTES_PASSWORD on the app’s Environment tab, then reload this page."
-        if len(self.password) < self.SHORTEST:
-            return f"The password is too short. Give MINUTES_PASSWORD at least {self.SHORTEST} characters."
-        return None
+    def sign(self, person, sid, until):
+        said = f"{person}.{sid}.{until}"
+        return f"{said}.{hmac.new(self.key, said.encode(), 'sha256').hexdigest()}"
 
-    def sign(self, until):
-        return f"{until}.{hmac.new(self.key, str(until).encode(), 'sha256').hexdigest()}"
+    def cookie(self, person, sid):
+        value = self.sign(person, sid, int(time.time()) + self.LASTS)
+        return f"{self.COOKIE}={value}; Path=/; Max-Age={self.LASTS}; Secure; HttpOnly; SameSite=Lax"
 
-    def cookie(self):
-        token = self.sign(int(time.time()) + self.LASTS)
-        return f"{self.COOKIE}={token}; Path=/; Max-Age={self.LASTS}; Secure; HttpOnly; SameSite=Lax".encode()
-
-    def days_left(self, headers):
-        """None when not signed in."""
+    def session(self, headers):
+        """(person, Clerk's session, seconds left) from a cookie this server made, or None."""
         try:
-            token = SimpleCookie(headers.get("cookie", ""))[self.COOKIE].value
-            until = int(token.split(".")[0])
+            value = SimpleCookie(headers.get("cookie", ""))[self.COOKIE].value
+            person, sid, until, _ = value.split(".")
+            left = int(until) - time.time()
         except (CookieError, KeyError, ValueError):
             return None
-        left = until - time.time()
-        return left / 86400 if left > 0 and hmac.compare_digest(token.encode(), self.sign(until).encode()) else None
+        good = left > 0 and hmac.compare_digest(value.encode(), self.sign(person, sid, until).encode())
+        return (person, sid, left) if good and person in self.accounts.people else None
 
-    def page(self, text="", status=200, form=True):
-        body = (WEB / "login.html").read_text("utf-8").replace("{message}", html.escape(text))
-        if not form:
-            body = body.replace('<form id="login"', '<form id="login" hidden')
-        return HTMLResponse(body, status)
+    def page(self, text="", status=200):
+        host = self.accounts.host
+        ready = host and not text
+        clerk = "".join(f'<script defer crossorigin="anonymous" src="https://{host}/npm/@clerk/{src}"{key}></script>\n' for src, key in (
+            ("ui@1/dist/ui.browser.js", ""),
+            ("clerk-js@6/dist/clerk.browser.js", f' data-clerk-publishable-key="{html.escape(self.accounts.key)}"'))) if ready else ""
+        body = (WEB / "login.html").read_text("utf-8").replace("{message}", html.escape(text)).replace("{clerk}", clerk)
+        own = clerk_headers(host) if ready else {}
+        return HTMLResponse(body, status, {k.decode(): v.decode() for k, v in own.items()})
 
-    async def login(self, receive):
+    async def login(self, receive, headers):
+        """The page brings a token from Clerk. Check it, then start our own session."""
         body = b""
         while True:
             message = await receive()
-            if message["type"] != "http.request":
-                return self.page(status=400)
+            if message["type"] != "http.request" or len(body) > 16384:
+                return JSONResponse({"error": "That didn’t work. Try again."}, 400)
             body += message.get("body", b"")
-            if len(body) > 4096:
-                return self.page("That password is too long.", 413)
             if not message.get("more_body"):
                 break
-        now = time.monotonic()
-        self.wrong = [t for t in self.wrong if now - t < 60]
-        if len(self.wrong) >= self.TRIES:
-            return self.page("Too many wrong passwords. Wait a minute, then try again.", 429)
-        given = parse_qs(body.decode("utf-8", "replace")).get("password", [""])[0]
-        if not hmac.compare_digest(given.encode(), self.password.encode()):
-            self.wrong.append(now)
-            return self.page("That password isn’t right.", 401)
-        return RedirectResponse("/", 303, headers={"set-cookie": self.cookie().decode()})
+        try:
+            token = json.loads(body)["token"]
+            if not isinstance(token, str):
+                raise ValueError
+            origin = f"{headers.get('x-forwarded-proto', 'https')}://{headers.get('host', '')}"
+            person, sid = await run_in_threadpool(self.accounts.sign_in, token, origin)
+        except (ValueError, KeyError, TypeError):
+            return JSONResponse({"error": "That didn’t work. Try again."}, 400)
+        except Refused as e:
+            return JSONResponse({"error": str(e)}, 403)
+        except Unreachable as e:
+            print(f"sign-in failed: {e}", flush=True)
+            return JSONResponse({"error": "Signing in isn’t working right now. Try again in a minute."}, 503)
+        await run_in_threadpool(self.signed_in, person)
+        return JSONResponse({"ok": True}, headers={"set-cookie": self.cookie(person, sid)})
 
-    async def answer(self, scope, receive, headers):
+    async def answer(self, scope, receive, headers, session):
         """The reply to someone who isn't signed in, or None to let the request through."""
         path, post = scope["path"], scope["method"] == "POST"
         if path == "/healthz":
@@ -150,15 +165,21 @@ class SignIn:
             return PlainTextResponse("Minutes only answers its own page.", 403)
         if path in self.OPEN:
             return None
-        if self.locked:
-            return JSONResponse({"error": self.locked}, 503) if path.startswith("/api/") else self.page(self.locked, 503, form=False)
+        api = path.startswith("/api/")
+        if self.accounts.problem:
+            return JSONResponse({"error": self.accounts.problem}, 503) if api else self.page(self.accounts.problem, 503)
         if path == "/login":
-            return await self.login(receive) if post else self.page()
+            return await self.login(receive, headers) if post else self.page()
         if path == "/logout" and post:
+            if session:
+                await run_in_threadpool(self.accounts.sign_out, session[1])
             gone = f"{self.COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"
-            return RedirectResponse("/login", 303, headers={"set-cookie": gone})
-        if self.days_left(headers) is None:
-            return JSONResponse({"error": "You’re signed out. Sign in again."}, 401) if path.startswith("/api/") else RedirectResponse("/login", 303)
+            return RedirectResponse("/login?out", 303, headers={"set-cookie": gone})
+        if not session or not await run_in_threadpool(self.accounts.stands, session[1]):
+            return JSONResponse({"error": "You’re signed out. Sign in again."}, 401) if api else RedirectResponse("/login", 303)
+        # A page left open while someone else signed in must not mix up two people's recordings.
+        if api and headers.get("x-minutes-person", session[0]) != session[0]:
+            return JSONResponse({"error": "Someone else has signed in to Minutes in this browser."}, 401)
         return None
 
     async def __call__(self, scope, receive, send):
@@ -168,7 +189,10 @@ class SignIn:
             return
         headers = headers_of(scope)
         extra = [(b"strict-transport-security", b"max-age=31536000"), (b"x-robots-tag", b"noindex")]
-        reply = await self.answer(scope, receive, headers)
-        if reply is None and scope["path"] not in self.OPEN and self.days_left(headers) < self.LASTS / 86400 - 1:
-            extra.append((b"set-cookie", self.cookie()))  # in use, so keep it going
+        session = self.session(headers)
+        reply = await self.answer(scope, receive, headers, session)
+        if reply is None and scope["path"] not in self.OPEN:
+            scope = {**scope, "person": session[0]}
+            if session[2] < self.LASTS - 86400:
+                extra.append((b"set-cookie", self.cookie(*session[:2]).encode()))  # in use, so keep it going
         await (reply or self.app)(scope, receive, secured(send, *extra))

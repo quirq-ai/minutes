@@ -55,7 +55,7 @@ Choose **Transcribe** on a recording. The first time, Minutes downloads a speech
 - *Light* is good at English but clearly weaker in some other languages, Hindi among them.
 - The language is detected. If it guesses wrong, set it under *Options*, or for one recording with *Transcribe again*.
 - In calls and screen recordings, lines are marked *You* and *Other side* or *Computer*. Several people on the other side are not told apart.
-- Transcribing waits while anything is being recorded, so it can't disturb a recording.
+- On your own computer, transcribing waits while anything is being recorded, so it can't disturb a recording.
 - Transcripts contain mistakes, above all in names and when people talk over each other. Check the recording before you rely on one.
 
 **NVIDIA cards on Windows or Linux:** add the library they need, about 0.6 GB, and Minutes uses the card whenever 3 GB of its memory is free:
@@ -92,14 +92,28 @@ To keep recordings elsewhere, set `MINUTES_DATA` to a folder, or start with `--d
 
 ## On a server
 
-The `Dockerfile` runs Minutes for use from anywhere, behind one password. Recordings made there are stored on the server, not on your computer, and the two libraries stay separate.
+The `Dockerfile` runs Minutes for use from anywhere, by as many people as you like. Each signs in with [Clerk](https://clerk.com) and has their own recordings, notes and transcripts. These are stored on the server, not on your computer, and the two libraries stay separate.
 
-- Set `MINUTES_PASSWORD` to at least 10 characters. Until then nothing opens. Changing it signs every browser out.
+| Setting | |
+|---|---|
+| `CLERK_PUBLISHABLE_KEY`, `CLERK_SECRET_KEY` | From the API keys page in Clerk. Until both are set, nothing opens |
+| `MINUTES_OWNER` | Your email address. You get no storage limit, and any recordings from before there were accounts |
+| `MINUTES_PERSON_GB` | How much everyone else can store, 2 GB unless you say otherwise |
+| `MINUTES_MODEL` | `small` unless you choose `turbo` |
+
 - Mount a disk at `/data`, or recordings are lost with the container.
 - It listens on port 3000, `/healthz` says whether it's up, and it needs HTTPS in front: browsers only record on secure pages.
 - One processor core and 2 GB of memory are enough for recording and the *Light* speech model.
 
-While you record, pieces are sent every second. If the connection drops, or the server restarts, the open tab keeps the recording and sends the rest afterwards. Phones can record voice and camera, but not calls or screens.
+**Who can sign up** is decided in Clerk, and by default that's anyone. To keep it to people you know, turn on an allowlist or invitations there. Part of the disk is always kept free for you, people take turns with saving and transcribing, and recordings over four hours aren't transcribed.
+
+**Clerk's test keys** work at any address but are limited to 100 people. Its live keys need a domain of your own. You can start with test keys and switch later: people are recognised by their verified email address and keep their recordings.
+
+**What people can see:** nobody can open someone else's recordings through Minutes, you included. But they're ordinary files on your server's disk, so you can read them there. Tell the people who use it.
+
+How long people stay signed in is set in Clerk, a week by default. Signing someone out or banning them there takes effect within five minutes. If Clerk can't be reached, people who are already signed in carry on.
+
+While you record, pieces are sent every second. If the connection drops, the server restarts or you're signed out, the open tab keeps the recording and sends the rest afterwards. Phones can record voice and camera, but not calls or screens.
 
 On [XO Launchpad](https://app.xo.builders), build with `docker build --platform linux/amd64` and push to the app's repository as `latest`, which also deploys it.
 
@@ -114,9 +128,9 @@ Python with Starlette and PyAV, and plain JavaScript with no build step.
 | `minutes/media.py` | Turns a capture into finished files, in its own process |
 | `minutes/listen.py` | Turns speech into text, in its own process |
 | `minutes/transcripts.py` | Speech models, and the queue of recordings to transcribe |
-| `minutes/access.py` | Decides who gets in |
+| `minutes/access.py`, `minutes/accounts.py` | Decide who gets in. The second is only for servers, and talks to Clerk |
 
-Run the tests inside the environment with `python -m unittest`. `MINUTES_SPEECH=1 python -m unittest tests.test_speech` also tries the real speech model.
+Run the tests inside the environment with `python -m unittest`. Those for signing in also need `requirements-server.txt`. `MINUTES_SPEECH=1 python -m unittest tests.test_speech` also tries the real speech model.
 
 ## Licence
 

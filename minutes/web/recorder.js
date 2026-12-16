@@ -13,7 +13,7 @@ const PLANS = {
 };
 const SILENT = 0.003; // about -50 dB: below any usable speech
 
-export const hosted = 'hosted' in document.body.dataset; // running on a server, behind a password
+export const hosted = 'hosted' in document.body.dataset; // running on a server, where people sign in
 export const isMac = /Mac/.test(navigator.platform);
 export const canHearComputer = 'userAgentData' in navigator; // Chrome, Edge, Brave, Arc
 export const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -22,7 +22,9 @@ const stopTracks = s => s?.getTracks().forEach(t => { t.onended = null; t.stop()
 class Cancelled extends Error {}
 
 export async function api(path, { json, ...init } = {}) {
-  if (json) init = { ...init, body: JSON.stringify(json), headers: { 'content-type': 'application/json' } };
+  const { person } = document.body.dataset; // whose page this is, in case somebody else signs in meanwhile
+  init.headers = { ...(json && { 'content-type': 'application/json' }), ...(person && { 'x-minutes-person': person }) };
+  if (json) init.body = JSON.stringify(json);
   const lost = () => Object.assign(new Error(hosted ? 'Can’t reach Minutes. Check your connection.' : 'Minutes has stopped running. Start it again to continue.'), { offline: true });
   let r;
   try { r = await fetch(path, init); } catch (e) { throw e.name === 'AbortError' ? e : lost(); }
@@ -63,8 +65,9 @@ class Uploader {
         this.problem = null;
         failures = 0;
       } catch (e) {
-        if ([404, 409, 410].includes(e.status)) {
-          this.fatal = e.status === 404 ? 'This recording was deleted.' : 'This recording can’t take any more data. What was saved so far is safe.';
+        if ([404, 409, 410, 413].includes(e.status)) {
+          this.full = e.status === 413;
+          this.fatal = this.full ? e.message : e.status === 404 ? 'This recording was deleted.' : 'This recording can’t take any more data. What was saved so far is safe.';
           this.queue = []; this.waiting = 0;
           return;
         }
@@ -346,7 +349,7 @@ export class Recorder extends EventTarget {
     if (media.state !== 'inactive') await new Promise(done => { media.onstop = done; media.stop(); });
     this.silence();
     await upload.drain();
-    while (!upload.fatal) {
+    while (!upload.fatal || upload.full) {
       try {
         await api(`/api/recordings/${id}/finish`, { method: 'POST', json: { duration: this.before / 1000, ...this.lastWords?.() } });
         break;

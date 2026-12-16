@@ -1,11 +1,14 @@
 """The web server: the page, the recordings and what can be done with them."""
 import asyncio
+import html
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 from starlette.applications import Starlette
@@ -18,25 +21,92 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from .access import WEB, LocalOnly, SignIn
+from .accounts import Accounts
 from .jobs import Jobs
-from .store import Closed, OffsetMismatch, Store
-from .transcripts import MODELS, LANGUAGES, Transcripts
+from .store import LIVE, Closed, OffsetMismatch, Store
+from .transcripts import Transcripts
 
 KINDS = {"call", "screen", "voice", "camera"}
-NEEDS_FREE = 300 * 1024 * 1024
+MB = 1024 * 1024
+NEEDS_FREE = 300 * MB
+PIECE = 64 * MB  # the most that is sent at once; the page sends about 8
+OVERRUN = 500 * MB  # a recording that is already running may go this far past someone's limit
+AT_ONCE = 5  # recordings one person can have running on a server
 TYPES = {".webm": "video/webm", ".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/mp4", ".m4a": "audio/mp4",
          ".txt": "text/plain; charset=utf-8", ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg", ".opus": "audio/ogg", ".flac": "audio/flac"}
 
 store: Store
 jobs: Jobs
 transcripts: Transcripts
+accounts: Accounts | None = None  # only on a server
+checked = {}  # person -> [when their space was measured, bytes left then]
+
+
+def who(request):
+    """The person asking. None on your own computer, where everything is yours."""
+    person = request.scope.get("person")
+    if accounts and not person:
+        raise HTTPException(401, "You’re signed out. Sign in again.")
+    return person
 
 
 def find(request):
+    """The recording in this address. Everything about one recording goes through here, so this is
+    where other people's are kept away. They look exactly like ones that don't exist."""
     m = store.get(request.path_params["rid"])
-    if not m:
+    if not m or (accounts and m.get("owner") != who(request)):
         raise HTTPException(404, "This recording doesn't exist any more.")
     return m
+
+
+def person_limit():
+    try:
+        return int(float(os.environ.get("MINUTES_PERSON_GB") or 2) * 1024 * MB)
+    except ValueError:
+        return 2048 * MB
+
+
+def room(person):
+    """(bytes there is still room for, what to say when that's too little)
+
+    People share a server's disk. Each gets a limit, and the last quarter of the disk (at most
+    10 GB) is kept for whoever runs the server, so that others can't stop them from recording.
+    """
+    disk = shutil.disk_usage(store.root)
+    if not accounts or accounts.runs_it(person):
+        return disk.free - NEEDS_FREE, "This disk is almost full. Free up some space first."
+    limit = person_limit()
+    mine, shared = limit - store.used(person), disk.free - max(NEEDS_FREE, min(disk.total // 4, 10 * 1024 * MB))
+    if shared < mine:
+        return shared, "This server is almost full, so it can’t take new recordings right now."
+    return mine, f"You’ve used the {limit / 1024 / MB:.3g} GB you have here. Delete recordings you no longer need, then try again."
+
+
+def need_room(request, size=0):
+    left, why = room(who(request))
+    if left < max(size, 1):
+        raise HTTPException(507, why)
+    if accounts and sum(m["status"] in LIVE for m in store.all(who(request))) >= AT_ONCE:
+        raise HTTPException(429, "You already have several recordings running. Stop one of them first.")
+
+
+def over_limit(person, size):
+    """While a recording runs, measure now and then rather than every second."""
+    if not accounts:
+        return False
+    if person not in checked or time.monotonic() - checked[person][0] > 20:
+        checked[person] = [time.monotonic(), room(person)[0]]
+    checked[person][1] -= size
+    return checked[person][1] < -OVERRUN
+
+
+async def read_body(request, most):
+    data = bytearray()
+    async for part in request.stream():
+        data += part
+        if len(data) > most:
+            raise HTTPException(413, "That’s too much at once.")
+    return bytes(data)
 
 
 def view(m):
@@ -46,8 +116,8 @@ def view(m):
 
 async def read_json(request):
     try:
-        body = await request.json()
-    except ValueError:
+        body = json.loads(await read_body(request, MB))
+    except (ValueError, ClientDisconnect):
         body = None
     if not isinstance(body, dict):
         raise HTTPException(400, "Expected a JSON object.")
@@ -64,31 +134,40 @@ async def ping(request):
 
 
 async def listing(request):
-    return JSONResponse({"recordings": [view(m) for m in store.all()], "disk": await run_in_threadpool(store.disk)})
+    person = who(request)
+    used = await run_in_threadpool(store.used, person)
+    free = shutil.disk_usage(store.root).free
+    if accounts and not accounts.runs_it(person):
+        free = max(0, (await run_in_threadpool(room, person))[0])
+    return JSONResponse({"recordings": [view(m) for m in store.all(person)], "disk": {"used": used, "free": free}})
 
 
 async def create(request):
     body = await read_json(request)
     if body.get("kind") not in KINDS:
         raise HTTPException(400, "Unknown kind of recording.")
-    if shutil.disk_usage(store.root).free < NEEDS_FREE:
-        raise HTTPException(507, "This disk is almost full. Free up some space before recording.")
+    await run_in_threadpool(need_room, request)
     raw = "capture.webm" if "webm" in str(body.get("mime")) else "capture.mp4"
     m = store.create(kind=body["kind"], raw=raw, split=bool(body.get("split")), video=bool(body.get("video")),
-                     **clean_text(body, "title"))
+                     **clean_text(body, "title"), **({"owner": who(request)} if accounts else {}))
     return JSONResponse(view(m), 201)
 
 
 async def chunk(request):
-    rid = find(request)["id"]
+    m = find(request)
+    rid = m["id"]
     try:
         offset = int(request.query_params["offset"])
     except (KeyError, ValueError):
         raise HTTPException(400, "Missing offset.")
     try:
-        data = await request.body()
+        data = await read_body(request, PIECE)
     except ClientDisconnect:  # nobody is left to answer; the piece will be sent again
         return Response(status_code=400)
+    if m["kind"] == "import" and offset + len(data) > m["expect"]:
+        raise HTTPException(400, "The file is longer than it said it was.")
+    if await run_in_threadpool(over_limit, who(request), len(data)):
+        raise HTTPException(413, "There’s no space left for this recording. What was saved so far is safe.")
     try:
         size = await run_in_threadpool(store.append, rid, max(offset, 0), data)
     except OffsetMismatch as e:
@@ -146,9 +225,9 @@ async def import_file(request):
     size = body.get("size")
     if not isinstance(size, int) or size <= 0:
         raise HTTPException(400, "This file is empty.")
-    if shutil.disk_usage(store.root).free < size + NEEDS_FREE:
-        raise HTTPException(507, "There isn't enough free disk space for this file.")
-    m = store.create(kind="import", status="uploading", raw="capture" + ext, expect=size, title=Path(name).stem[:200])
+    await run_in_threadpool(need_room, request, size)
+    m = store.create(kind="import", status="uploading", raw="capture" + ext, expect=size, title=Path(name).stem[:200],
+                     **({"owner": who(request)} if accounts else {}))
     return JSONResponse(view(m), 201)
 
 
@@ -201,7 +280,7 @@ async def transcribe(request):
     if m["status"] != "ready":
         raise HTTPException(409, "This recording is still being saved.")
     choice = {k: body[k] for k in ("model", "language") if k in body}
-    if choice.get("model", "small") not in MODELS or choice.get("language", "auto") not in LANGUAGES:
+    if not transcripts.offers(choice.get("model", transcripts.model), choice.get("language", "auto")):
         raise HTTPException(400, "Unknown speech model or language.")
     transcripts.add(m["id"], **choice)
     return JSONResponse(view(store.get(m["id"])))
@@ -214,16 +293,16 @@ async def stop_transcribing(request):
 
 
 async def search(request):
-    return JSONResponse(await run_in_threadpool(transcripts.search, request.query_params.get("q", "")[:200]))
+    return JSONResponse(await run_in_threadpool(transcripts.search, request.query_params.get("q", "")[:200], who(request)))
 
 
 async def settings(request):
     if request.method == "PATCH":
         try:
-            transcripts.choose(await read_json(request))
+            transcripts.choose(await read_json(request), who(request))
         except ValueError:
             raise HTTPException(400, "Unknown speech model or language.")
-    return JSONResponse(transcripts.view())
+    return JSONResponse(transcripts.view(who(request)))
 
 
 async def reveal(request):
@@ -246,27 +325,32 @@ async def file(request):
     path = store.folder(m["id"]) / name if name else None
     if not path or not path.exists():
         raise HTTPException(404, "File not found.")
+    kind = TYPES.get(path.suffix, "application/octet-stream")  # never let a browser guess what an added file is
     if "download" in request.query_params:
         title = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", m["title"]).strip(" .") or "Recording"
-        return FileResponse(path, filename=title + path.suffix, media_type=TYPES.get(path.suffix))
+        return FileResponse(path, filename=title + path.suffix, media_type=kind)
     if which == "poster":
         return FileResponse(path, media_type="image/jpeg", headers={"cache-control": "private, max-age=86400"})
-    return FileResponse(path, media_type=TYPES.get(path.suffix))
+    return FileResponse(path, media_type=kind)
 
 
 async def index(request):
     page = (WEB / "index.html").read_text("utf-8")
-    return HTMLResponse(page.replace("<body ", "<body data-hosted ") if request.app.state.hosted else page)
+    if accounts:
+        person = who(request)
+        page = page.replace("<body ", f'<body data-hosted data-person="{person}" data-label="{html.escape(accounts.label(person))}" ')
+    return HTMLResponse(page)
 
 
 async def error(request, exc):
     return JSONResponse({"error": exc.detail}, exc.status_code)
 
 
-def create_app(data, password=None):
-    """With a password (even an empty one) this is a server others can reach; without, it's only for this computer."""
-    global store, jobs, transcripts
-    hosted = password is not None
+def create_app(data, people=None):
+    """With people to sign in this is a server others can reach; without, it's only for this computer."""
+    global store, jobs, transcripts, accounts
+    hosted, accounts = people is not None, people
+    checked.clear()
     store = Store(data)
     jobs = Jobs(store)
     transcripts = Transcripts(store, jobs, data, hosted)
@@ -296,8 +380,15 @@ def create_app(data, password=None):
         Route(one + "/file/{which}", file),
         Mount("/", StaticFiles(directory=WEB)),
     ], exception_handlers={HTTPException: error})
-    app.state.hosted = hosted
-    return SignIn(app, password.strip(), data) if hosted else LocalOnly(app)
+    if not hosted:
+        return LocalOnly(app)
+
+    def claim(person):  # recordings from before there were accounts
+        if accounts.runs_it(person):
+            store.adopt(person)
+    for person in list(accounts.people):
+        claim(person)
+    return SignIn(app, accounts, data, claim)
 
 
 class TakeOver:
@@ -307,16 +398,16 @@ class TakeOver:
     once the old one has let go of them. Two copies never write at the same time.
     """
 
-    def __init__(self, data, password):
+    def __init__(self, data, *keys):
         self.app = None
-        threading.Thread(target=self._wait, args=(Path(data), password), daemon=True).start()
+        threading.Thread(target=self._wait, args=(Path(data), keys), daemon=True).start()
 
-    def _wait(self, data, password):
+    def _wait(self, data, keys):
         import fcntl  # servers run Linux
         data.mkdir(parents=True, exist_ok=True)
         self.lock = open(data / "lock", "w")  # held until this process ends
         fcntl.flock(self.lock, fcntl.LOCK_EX)
-        self.app = create_app(data, password)
+        self.app = create_app(data, Accounts(*keys, data))
 
     async def __call__(self, scope, receive, send):
         up = scope["path"] == "/healthz"

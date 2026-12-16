@@ -34,12 +34,14 @@ def main():
     p.add_argument("--data", default=os.environ.get("MINUTES_DATA", home / "data"), help="where recordings are kept")
     p.add_argument("--no-browser", action="store_true")
     p.add_argument("--hosted", action="store_true", default=os.environ.get("MINUTES_HOSTED") == "1",
-                   help="run on a server: answer everyone, behind the password in MINUTES_PASSWORD")
+                   help="run on a server: people sign in with Clerk, using CLERK_PUBLISHABLE_KEY and CLERK_SECRET_KEY")
     args = p.parse_args()
     if args.hosted:
         import uvicorn
         from .server import TakeOver
-        return uvicorn.run(TakeOver(args.data, os.environ.get("MINUTES_PASSWORD", "")), host="0.0.0.0", port=args.port,
+        os.environ["MINUTES_HOSTED"] = "1"
+        keys = (os.environ.get(name) for name in ("CLERK_PUBLISHABLE_KEY", "CLERK_SECRET_KEY", "MINUTES_OWNER"))
+        return uvicorn.run(TakeOver(args.data, *keys), host="0.0.0.0", port=args.port,
                            lifespan="off", log_level="warning", timeout_graceful_shutdown=5)
     url = f"http://localhost:{args.port}"
 

@@ -28,7 +28,7 @@ jobs:
           python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: requirements*.txt
-      - run: pip install -r requirements.txt -r requirements-transcripts.txt
+      - run: pip install -r requirements.txt -r requirements-transcripts.txt -r requirements-server.txt
       - run: python -m unittest
       - if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq espeak-ng
@@ -57,13 +57,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: docker build -t minutes .
-      - name: Starts, and stays shut without the password
+      - name: Starts, and stays shut until people can sign in
         run: |
-          docker run -d --name minutes --cpus 1 --memory 2g -p 3000:3000 -v minutes:/data -e MINUTES_PASSWORD="$(openssl rand -hex 12)" minutes
-          for i in $(seq 1 30); do curl -sf http://localhost:3000/healthz && break; sleep 1; done
-          for i in $(seq 1 30); do [ "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/api/recordings)" = 401 ] && break; sleep 1; done
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/api/recordings)" = 401
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/quirq.svg)" = 200
+          status() { curl -s -o /dev/null -w '%{http_code}' "http://localhost:3000$1"; }
+          start() {
+            docker rm -f minutes 2> /dev/null || true
+            docker run -d --name minutes --cpus 1 --memory 2g -p 3000:3000 -v minutes:/data "$@" minutes
+            for i in $(seq 1 30); do [ "$(status /quirq.svg)" = 200 ] && break; sleep 1; done
+            test "$(status /healthz)" = 200
+          }
+          start
+          test "$(status /login)" = 503
+          test "$(status /api/recordings)" = 503
+          curl -s http://localhost:3000/login | grep CLERK_PUBLISHABLE_KEY > /dev/null
+          start -e CLERK_PUBLISHABLE_KEY="pk_test_$(printf 'example.clerk.accounts.dev$' | base64)" -e CLERK_SECRET_KEY=sk_test_example
+          test "$(status /login)" = 200
+          test "$(status /api/recordings)" = 401
           test "$(docker exec minutes stat -c %u /proc/1)" = 10001  # not root
-          docker exec minutes python -c "import faster_whisper"
+          docker exec minutes python -c "import faster_whisper, jwt, cryptography"
           docker logs minutes

@@ -11,13 +11,9 @@
 <body class="door">
 <main class="rail">
   <h1 class="brand"><img src="/quirq.svg" alt="quirq" width="57" height="23">Minutes</h1>
-  <p class="alert" role="alert">{message}</p>
-  <form id="login" method="post" action="/login">
-    <input type="text" name="username" value="minutes" autocomplete="username" hidden>
-    <label for="password">Password</label>
-    <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
-    <button class="primary">Sign in</button>
-  </form>
+  <p class="alert" id="message" role="alert">{message}</p>
+  <div id="sign-in"></div>
 </main>
+{clerk}<script defer src="/login.js"></script>
 </body>
 </html>

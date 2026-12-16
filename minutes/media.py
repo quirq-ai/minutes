@@ -7,6 +7,7 @@ A damaged file can then never take the recorder down with it. Progress and the
 result are printed as JSON lines.
 """
 import json
+import os
 import sys
 from fractions import Fraction
 from pathlib import Path
@@ -16,6 +17,10 @@ import numpy as np
 
 RATE = 48000
 BUCKET = RATE // 20  # one waveform peak per 50 ms
+# Files that hold sound or pictures themselves. FFmpeg also reads playlists, which name other files to
+# open, and those have no business among recordings that strangers add to a server.
+FORMATS = ("matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,asf,flv,mpeg,mpegts,mp3,wav,w64,ogg,flac,aac,ac3,eac3,aiff,caf,amr,wv,au")
+LARGEST = 8192 * 4320  # pixels in one picture
 PLAYABLE_FILES = {".mp4", ".m4v", ".mov", ".webm", ".mp3", ".m4a", ".wav", ".ogg", ".opus", ".flac"}
 PLAYABLE_VIDEO = {"h264", "vp8", "vp9", "av1"}
 PLAYABLE_AUDIO = {"aac", "mp3", "opus", "vorbis", "flac", "pcm_s16le", "pcm_s24le", "pcm_f32le"}
@@ -23,6 +28,15 @@ PLAYABLE_AUDIO = {"aac", "mp3", "opus", "vorbis", "flac", "pcm_s16le", "pcm_s24l
 
 def say(**msg):
     print(json.dumps(msg), flush=True)
+
+
+def open_media(path):
+    source = av.open(str(path), options={"format_whitelist": FORMATS, "protocol_whitelist": "file"})
+    for v in source.streams.video:
+        if v.codec_context.width * v.codec_context.height > LARGEST:
+            source.close()
+            raise ValueError("The picture in this video is too large.")
+    return source
 
 
 class Progress:
@@ -142,7 +156,7 @@ def finish_capture(folder, meta):
     """Raw browser capture -> a seekable file with a real duration."""
     raw = folder / meta["raw"]
     progress = Progress(meta.get("duration"))
-    with av.open(str(raw)) as src:
+    with open_media(raw) as src:
         v, a = real_video(src), first(src, "audio")
         if v is None and a is None:
             raise ValueError("Nothing was recorded.")
@@ -191,7 +205,7 @@ def finish_import(folder, meta):
     """Keep the imported file as it is; convert a copy only if browsers can't play it."""
     raw = folder / meta["raw"]
     name = "media" + raw.suffix
-    with av.open(str(raw)) as src:
+    with open_media(raw) as src:
         v, a = real_video(src), first(src, "audio")
         if v is None and a is None:
             raise ValueError("No audio or video found in this file.")
@@ -220,7 +234,7 @@ def convert(source, target, progress=None, offset=0.0):
     """Any audio or video -> H.264/AAC that opens everywhere."""
     tmp = target.with_name("converting-" + target.name)
     clock = Fraction(1, 90000)
-    with av.open(str(source)) as src, \
+    with open_media(source) as src, \
             av.open(str(tmp), "w", format="mp4", options={"movflags": "+faststart"}) as out:
         v, a = real_video(src), first(src, "audio")
         if v:
@@ -265,7 +279,7 @@ def convert(source, target, progress=None, offset=0.0):
 
 
 def poster(path, target, duration):
-    with av.open(str(path)) as src:
+    with open_media(path) as src:
         v = real_video(src)
         src.seek(int(min(duration * 0.1, 30) * av.time_base))
         frame = next(src.decode(v))
@@ -304,11 +318,16 @@ def share(folder):
 
 if __name__ == "__main__":
     av.logging.set_level(av.logging.PANIC)
+    if sys.platform == "linux" and os.environ.get("MINUTES_HOSTED") == "1":
+        import resource  # a file made to use up all the memory ends this process, not the server
+        resource.setrlimit(resource.RLIMIT_DATA, (5 << 29, 5 << 29))
     try:
         say(result={"save": save, "share": share}[sys.argv[1]](Path(sys.argv[2])))
     except Exception as e:
         print(repr(e), file=sys.stderr)
-        if isinstance(e, av.FFmpegError):
+        if isinstance(e, MemoryError):
+            say(error="This file needs more memory than there is.")
+        elif isinstance(e, av.FFmpegError):
             say(error="This file is damaged, or isn’t audio or video.")
         else:
             say(error=str(e) if isinstance(e, ValueError) else "Something went wrong while saving.")

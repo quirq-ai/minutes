@@ -56,9 +56,10 @@ class Store:
             m = self.items.get(rid)
             return dict(m) if m and m["status"] != "deleted" else None
 
-    def all(self):
+    def all(self, owner=None):
+        """Every recording, or only one person's. On your own computer recordings have no owner."""
         with self.lock:
-            live = [dict(m) for m in self.items.values() if m["status"] != "deleted"]
+            live = [dict(m) for m in self.items.values() if m["status"] != "deleted" and owner in (None, m.get("owner"))]
         return sorted(live, key=lambda m: m["created"], reverse=True)
 
     def create(self, **fields):
@@ -147,6 +148,14 @@ class Store:
         with self.lock:
             return any(m["status"] == "recording" for m in self.items.values())
 
+    def adopt(self, owner):
+        """Give recordings from before there were accounts to the person who runs the server."""
+        with self.lock:
+            for m in self.items.values():
+                if not m.get("owner"):
+                    m["owner"] = owner
+                    self._write(m)
+
     def delete(self, rid):
         """Remove for good. If a file is still open, hide it and let purge() finish."""
         self.update(rid, status="deleted")
@@ -169,6 +178,12 @@ class Store:
                     self.items.pop(rid, None)
                     self.seen.pop(rid, None)
 
-    def disk(self):
-        used = sum(f.stat().st_size for f in self.root.glob("*/*") if f.is_file())
-        return {"used": used, "free": shutil.disk_usage(self.root).free, "path": str(self.root)}
+    def used(self, owner=None):
+        total = 0
+        for m in self.all(owner):
+            for f in self.folder(m["id"]).glob("*"):
+                try:
+                    total += f.stat().st_size
+                except OSError:  # gone since it was listed
+                    pass
+        return total

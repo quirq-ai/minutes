@@ -110,6 +110,7 @@ async function loadSpeech(change) {
   $('#transcribe').checked = speech.transcribe;
   $('#model').replaceChildren(...models().map(m => h('option', { value: m.id, selected: m.id === speech.model }, modelName(m))));
   const model = models().find(m => m.id === speech.model);
+  $('#model').parentElement.hidden = models().length < 2;
   $('#language').replaceChildren(...languageList(speech.language));
   $('#language').parentElement.hidden = !!model?.language; // this model only takes one
   $('#speech-hint').textContent = !model ? '' : model.here ? `Uses ${model.about}, ${hosted ? 'on this server' : 'on this computer'}.`
@@ -412,7 +413,7 @@ function drawLibrary() {
       ? h('p', { class: 'empty' }, 'No recordings match. ', h('button', { class: 'quiet', onclick: () => { query = ''; spoken = {}; filter = 'all'; shown = null; drawMain(); } }, 'Show all'))
       : h('div', { class: 'empty' }, h('h2', {}, 'Nothing recorded yet'),
         h('p', {}, 'Choose Call, Screen, Voice or Camera to start. You can also drop audio or video files anywhere on this page.'),
-        h('p', {}, hosted ? 'Recordings are saved to this server every second while you record, behind your password.'
+        h('p', {}, hosted ? 'Recordings are saved to this server every second while you record. Other people who sign in can’t see them.'
           : 'Recordings are written to this computer every second while you record, and never leave it.')));
   }
   if (shown === 'library') { // keep the search box, and the caret in it
@@ -641,6 +642,7 @@ function confirmDelete(m) {
 }
 
 $('#sign-out').hidden = !hosted;
+$('#signed-in').textContent = document.body.dataset.label ?? '';
 listDevices();
 drawRail();
 refresh();
