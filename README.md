@@ -49,9 +49,10 @@ Choose **Transcribe** on a recording. The first time, Minutes downloads a speech
 | Speech model | Download | Memory | An hour-long call takes about |
 |---|---|---|---|
 | **Best** (Whisper large-v3-turbo) | 1.6 GB | 2 GB | 1 minute on an RTX 4090, 20 minutes on 8 threads of a fast desktop processor |
-| **Light** (Whisper small) | 0.5 GB | 0.8 GB | 8 minutes on 8 threads, 15 minutes on one fast core |
+| **Light** (Whisper small) | 0.5 GB | 1 GB | 9 minutes, even on a single fast core |
 
-- Minutes picks *Best* on a computer with six or more processor threads and *Light* below that. Change it under *Options*.
+- Minutes picks *Best* on a computer with six or more processor threads, and *Light* on smaller ones and on servers. Change it under *Options*.
+- *Light* is good at English but clearly weaker in some other languages, Hindi among them.
 - The language is detected. If it guesses wrong, set it under *Options*, or for one recording with *Transcribe again*.
 - In calls and screen recordings, lines are marked *You* and *Other side* or *Computer*. Several people on the other side are not told apart.
 - Transcribing waits while anything is being recorded, so it can't disturb a recording.
