@@ -14,7 +14,7 @@ Minutes records calls, screen workflows, voice notes and camera video, then turn
 
 ## Start it
 
-You need [Python 3.10 or newer](https://www.python.org/downloads/) and Chrome or Edge. [Download this repository](https://github.com/quirq-ai/minutes/archive/refs/heads/main.zip) and unpack it, or clone it. Then:
+You need Chrome or Edge, and [Python 3.14](https://www.python.org/downloads/release/python-31411/). Versions 3.11 to 3.13 work too; on 3.15 Minutes records, but can't transcribe yet. [Download this repository](https://github.com/quirq-ai/minutes/archive/refs/heads/main.zip) and unpack it, or clone it. Then:
 
 - **Windows:** double-click `Minutes.cmd`
 - **Mac:** run `bash Minutes.command` in Terminal from this folder

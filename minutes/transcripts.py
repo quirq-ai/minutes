@@ -6,6 +6,7 @@ import os
 import queue
 import shutil
 import ssl
+import sys
 import threading
 import time
 import urllib.request
@@ -48,23 +49,25 @@ class Problem(Exception):
     """Something to tell the person, in words meant for them."""
 
 
-def cores():
+def cores(limits=Path("/sys/fs/cgroup")):
     """Processor cores this may use. Containers are often allowed fewer than the machine has."""
     n = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-    try:
-        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
-        n = min(n, max(1, round(int(quota) / int(period))))
-    except (OSError, ValueError):
-        pass
+    for names in (["cpu.max"], ["cpu/cpu.cfs_quota_us", "cpu/cpu.cfs_period_us"]):  # newer and older Linux
+        try:
+            quota, period = " ".join((limits / name).read_text() for name in names).split()
+            if int(quota) > 0:
+                return min(n, max(1, round(int(quota) / int(period))))
+        except (OSError, ValueError):  # not that kind, or no limit
+            pass
     return n
 
 
 class Transcripts:
-    def __init__(self, store, jobs, data):
+    def __init__(self, store, jobs, data, hosted=False):
         self.store, self.jobs = store, jobs
         self.models = Path(os.environ.get("MINUTES_MODELS") or Path(data) / "models")
         self.file = Path(data) / "settings.json"
-        self.settings = {"transcribe": True, "model": "turbo" if cores() >= 6 else "small", "language": "auto"}
+        self.settings = {"transcribe": True, "model": "turbo" if cores() >= 6 and not hosted else "small", "language": "auto"}
         try:
             saved = json.loads(self.file.read_text("utf-8"))
             self.settings.update({k: saved[k] for k in self.settings if k in saved})
@@ -84,11 +87,21 @@ class Transcripts:
     def installed():
         return importlib.util.find_spec("faster_whisper") is not None
 
+    @staticmethod
+    def missing():
+        """Why there are no transcripts on this computer, if there can't be."""
+        if Transcripts.installed():
+            return None
+        if sys.version_info >= (3, 15):
+            return (f"Transcripts don’t work with Python {sys.version_info[0]}.{sys.version_info[1]} yet. "
+                    "Install Python 3.14, delete the .venv folder inside the Minutes folder, and start Minutes again.")
+        return "The transcript part of Minutes isn’t installed. Close Minutes and start it again while you’re online."
+
     def here(self, model):
         return (self.models / model / "model.bin").exists()
 
     def view(self):
-        return {**self.settings, "installed": self.installed(), "languages": LANGUAGES, "models": [
+        return {**self.settings, "installed": self.installed(), "missing": self.missing(), "languages": LANGUAGES, "models": [
             {"id": k, "name": m["name"], "about": m["about"], "here": self.here(k), "language": m.get("language"),
              "size": sum(size for size, _ in m.get("files", {}).values())}
             for k, m in MODELS.items() if "files" in m or self.here(k)]}
@@ -165,7 +178,7 @@ class Transcripts:
 
     def _run(self, rid, m):
         if not self.installed():
-            raise Problem("The transcript part of Minutes isn’t installed. Close Minutes and start it again while you’re online.")
+            raise Problem(self.missing())
         choice, step, folder = m["transcript_with"], self.steps[rid], self.store.folder(rid)
         model = MODELS[choice["model"]]
         if not self.here(choice["model"]):
@@ -244,7 +257,7 @@ class Transcripts:
                 except OSError as e:
                     misses += 1
                     print(f"getting the speech model: {e!r}", flush=True)
-                    time.sleep(min(10, 2 ** misses) / 2)
+                    time.sleep(min(30, 2 ** misses))  # keeps trying for about three minutes
                 if misses > 8 or wrong > 1:
                     raise Problem("The speech model couldn’t be downloaded. Check the internet connection, then try again.")
             done += size

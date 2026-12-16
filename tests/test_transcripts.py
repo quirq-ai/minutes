@@ -261,6 +261,28 @@ for name in [n for n in dir(Queue) if n.startswith("test_")]:
     setattr(GettingTheModel, name, None)
 
 
+class Limits(Case):
+    def test_a_container_uses_only_the_cores_it_was_given(self):
+        root = Path(self.tmp.name)
+        with mock.patch.object(transcripts.os, "cpu_count", lambda: 32), mock.patch.object(transcripts.os, "sched_getaffinity", lambda _: range(32), create=True):
+            self.assertEqual(transcripts.cores(root), 32)
+            (root / "cpu").mkdir()
+            (root / "cpu" / "cpu.cfs_quota_us").write_text("100000\n")
+            (root / "cpu" / "cpu.cfs_period_us").write_text("100000\n")
+            self.assertEqual(transcripts.cores(root), 1)
+            (root / "cpu" / "cpu.cfs_quota_us").write_text("-1\n")
+            self.assertEqual(transcripts.cores(root), 32)
+            (root / "cpu.max").write_text("250000 100000\n")
+            self.assertEqual(transcripts.cores(root), 2)
+            (root / "cpu.max").write_text("max 100000\n")
+            self.assertEqual(transcripts.cores(root), 32)
+
+    def test_a_server_starts_with_the_light_model(self):
+        with mock.patch.object(transcripts, "cores", lambda: 32):
+            self.assertEqual(Transcripts(self.store, Jobs(self.store), self.tmp.name, hosted=True).settings["model"], "small")
+            self.assertEqual(Transcripts(self.store, Jobs(self.store), self.tmp.name).settings["model"], "turbo")
+
+
 class Asking(Case):
     def setUp(self):
         super().setUp()

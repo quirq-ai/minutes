@@ -269,7 +269,7 @@ def create_app(data, password=None):
     hosted = password is not None
     store = Store(data)
     jobs = Jobs(store)
-    transcripts = Transcripts(store, jobs, data)
+    transcripts = Transcripts(store, jobs, data, hosted)
     jobs.before_save, jobs.after_save = transcripts.stop, transcripts.saved
     one = "/api/recordings/{rid}"
     app = Starlette(routes=[

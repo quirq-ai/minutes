@@ -474,7 +474,7 @@ async function drawTranscript(m) {
       h('p', { class: 'hint', id: 'hearing', role: 'status' }, transcriptText(m.listening ?? { step: 'waiting' })));
   }
   if (!speech.installed) {
-    return box.replaceChildren(head(), h('p', { class: 'hint' }, 'The transcript part of Minutes isn’t installed. Close Minutes and start it again while you’re online.'));
+    return box.replaceChildren(head(), h('p', { class: 'hint' }, speech.missing));
   }
   const model = models().find(x => x.id === speech.model);
   if (!m.transcript || m.transcript === 'failed') {

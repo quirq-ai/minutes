@@ -5,14 +5,15 @@ cd /d "%~dp0"
 set "PYTHON=.venv\Scripts\python.exe"
 if exist "%PYTHON%" goto packages
 
+rem The speech packages lag behind the newest Python, so versions they support come first.
 set "FOUND="
-for %%P in ("py -3" "python") do (
+for %%P in ("py -3.13" "py -3.12" "py -3.14" "py -3.11" "py -3" "python") do (
   if not defined FOUND (
     %%~P -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>nul && set "FOUND=%%~P"
   )
 )
 if not defined FOUND (
-  echo Minutes needs Python 3.10 or newer.
+  echo Minutes needs Python 3.11 to 3.14.
   echo Install it from https://www.python.org/downloads/ and open Minutes again.
   goto stopped
 )
