@@ -11,7 +11,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from .work import Line, start
+from .work import Line, cores, start
 
 # Exact versions, checked after downloading. "language" is for models that only take one.
 MODELS = {
@@ -47,19 +47,6 @@ LONGEST = 4 * 3600  # seconds; on a server, longer recordings would keep everyon
 
 class Problem(Exception):
     """Something to tell the person, in words meant for them."""
-
-
-def cores(limits=Path("/sys/fs/cgroup")):
-    """Processor cores this may use. Containers are often allowed fewer than the machine has."""
-    n = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-    for names in (["cpu.max"], ["cpu/cpu.cfs_quota_us", "cpu/cpu.cfs_period_us"]):  # newer and older Linux
-        try:
-            quota, period = " ".join((limits / name).read_text() for name in names).split()
-            if int(quota) > 0:
-                return min(n, max(1, round(int(quota) / int(period))))
-        except (OSError, ValueError):  # not that kind, or no limit
-            pass
-    return n
 
 
 class Transcripts:
@@ -190,7 +177,7 @@ class Transcripts:
         and somebody is always at it, so there only saving does."""
         step = self.steps[rid]
         before = dict(step)
-        while self.wanted(rid) and ("quick" in self.jobs.running or not self.hosted and (self.store.recording() or self.jobs.running)):
+        while self.wanted(rid) and ("quick" in self.jobs.running or not self.hosted and (self.store.recording() or "slow" in self.jobs.running)):
             step["step"] = "waiting"
             time.sleep(0.5)
         step.update(before)

@@ -19,20 +19,14 @@ from pathlib import Path
 import av
 import numpy as np
 
-from .media import Progress, decode, first, open_media, packets, say
-from .transcripts import cores
+from .media import Progress, decode, first, my_turn, open_media, packets, say
+from .work import cores
 
 RATE = 16000
 BLOCK = 300  # seconds heard at a time
 REACH = 30  # how far past that to look for a quiet place to cut
 FILLER = re.compile(r"\s*\b(nan){2,}\b")  # the Hinglish model learned this from empty labels
 ENDS = (".", "?", "!", "…", "।", "。", "？", "！")
-
-
-def my_turn():
-    say(ready=True)
-    if not sys.stdin.readline():
-        sys.exit(1)  # the server is gone
 
 
 # ------------------------------------------------------------------ sound
@@ -224,12 +218,13 @@ def as_text(found, other):
 
 def listen(folder, model_folder, language):
     meta = json.loads((folder / "meta.json").read_text("utf-8"))
-    split = meta["split"] and (folder / "tracks.webm").exists()
+    tracks = folder / (meta.get("tracks") or "tracks.webm")
+    split = meta["split"] and tracks.exists()
     progress = Progress(meta["duration"])
     model, on = load(model_folder)
     my_turn()
     heard, spoken = [[], []], None if language == "auto" else language
-    for at, block in sound(folder / ("tracks.webm" if split else meta["media"]), split):
+    for at, block in sound(tracks if split else folder / meta["media"], split):
         if np.abs(block).max(initial=0) >= 0.002:
             if language == "auto":
                 spoken = language_of(model, block, spoken)

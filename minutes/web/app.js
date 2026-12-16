@@ -365,6 +365,9 @@ function transcriptText({ step, progress }) {
   const part = progress ? `, ${Math.round(progress * 100)}%` : '…';
   return { waiting: 'Waiting to transcribe…', model: `Getting the speech model${part}`, listening: `Transcribing${part}` }[step];
 }
+function compressText({ progress, waiting }) {
+  return waiting ? 'Compressing waits while you record' : progress ? `Compressing, ${Math.round(progress * 100)}%` : 'Compressing…';
+}
 const otherSide = m => m.kind === 'call' ? 'Other side' : 'Computer';
 
 function row(m) {
@@ -442,17 +445,64 @@ function drawMain() {
 
 const back = () => h('a', { class: 'back', href: '#/' }, '‹ Recordings');
 const download = (id, which) => h('a', { href: `/api/recordings/${id}/file/${which}?download`, download: '' }).click();
+const factsOf = m => [KIND[m.kind][0], `${dayOf(m.created)}, ${timeOf(m.created)}`, ...(m.status === 'ready' ? [clock(m.duration), bytes(m.size)] : []),
+  m.height && `${m.width} × ${m.height}`, m.compressed && `Compressed, ${bytes(m.compressed.from - m.compressed.to)} saved`].filter(Boolean).join('  ·  ');
 function updateDetail(m) {
   if ($('#progress')) $('#progress').textContent = statusText(m) || '';
+  $('#facts').textContent = factsOf(m);
   drawTranscript(m);
-  const b = $('#share');
-  if (!b) return;
-  const making = m.job?.task === 'share';
-  b.textContent = making ? `Converting, ${Math.round(m.job.progress * 100)}%` : m.share ? 'Download MP4' : 'Convert to MP4';
-  b.disabled = making;
-  if (making || !b.dataset.asked) return;
+  drawActions(m);
+  if (player && player.dataset.file !== m.play) { // compressed meanwhile: carry on from the same place in the smaller file
+    const { currentTime, paused, playbackRate } = player;
+    player.addEventListener('loadedmetadata', () => {
+      player.currentTime = currentTime;
+      player.playbackRate = playbackRate;
+      if (!paused) player.play().catch(() => {});
+    }, { once: true });
+    load(m);
+    setTimeout(refresh, 6000); // by then the originals are gone, and there's more free space to show
+  }
+}
+function load(m) {
+  player.dataset.file = m.play;
+  player.src = `/api/recordings/${m.id}/file/play?${m.play}`;
+}
+
+/** The buttons under a recording. Redrawn only when there are other things to do with it. */
+let actionsShown = null, shareAsked = null;
+function drawActions(m) {
+  const box = $('#actions');
+  if (!box || m.status !== 'ready') return;
+  const task = m.job?.task ?? (m.compressing ? 'compress' : null), busy = task === 'compress' || task === 'share';
+  const key = [m.id, m.media, m.share, busy && task, m.compress_error].join();
+  if (!box.childElementCount || key !== actionsShown) {
+    actionsShown = key;
+    const path = `/api/recordings/${m.id}`, call = attempt(api);
+    const share = async () => {
+      if (m.share) return download(m.id, 'share');
+      shareAsked = m.id;
+      await call(`${path}/share`, { method: 'POST' });
+      refresh();
+    };
+    const convertible = m.video && !m.media.endsWith('.mp4');
+    box.replaceChildren(...[
+      h('button', { onclick: () => download(m.id, 'media') }, convertible && m.media.endsWith('.webm') ? 'Download WebM' : 'Download'),
+      convertible && h('button', { id: 'share', title: 'MP4 opens in every app, including QuickTime and phones', disabled: busy, onclick: share }, m.share ? 'Download MP4' : 'Convert to MP4'),
+      m.video && !m.compressed && h('button', { id: 'compress', title: 'Makes this recording take up much less space', disabled: busy, onclick: async () => {
+        if (!await confirmCompress(m)) return;
+        await call(`${path}/compress`, { method: 'POST' });
+        refresh();
+      } }, 'Compress'),
+      task === 'compress' && h('button', { class: 'quiet', onclick: () => call(`${path}/compress`, { method: 'DELETE' }).then(refresh) }, 'Stop'),
+      ...box.always,
+      m.compress_error && h('p', { class: 'hint' }, m.compress_error),
+    ].filter(Boolean));
+  }
+  if (task === 'share') $('#share').textContent = `Converting, ${Math.round(m.job.progress * 100)}%`;
+  if (task === 'compress') $('#compress').textContent = compressText(m.job ?? {});
+  if (shareAsked !== m.id || task === 'share') return;
   if (m.share) download(m.id, 'share'); else if (m.share_error) toast(m.share_error); else return;
-  delete b.dataset.asked;
+  shareAsked = null;
 }
 
 /** The transcript part of a recording's page. Redrawn only when something about it changes. */
@@ -538,9 +588,7 @@ async function drawDetail(m) {
     onkeydown: e => e.key === 'Enter' && title.blur(),
   });
   title.value = m.title;
-  const facts = [KIND[m.kind][0], `${dayOf(m.created)}, ${timeOf(m.created)}`, m.status === 'ready' && clock(m.duration),
-    m.status === 'ready' && bytes(m.size), m.height && `${m.width} × ${m.height}`].filter(Boolean).join('  ·  ');
-  const head = [back(), title, h('p', { class: 'facts' }, facts)];
+  const head = [back(), title, h('p', { class: 'facts', id: 'facts' }, factsOf(m))];
 
   if (m.status === 'error') {
     return $('#main').replaceChildren(...head, h('div', { class: 'alert' }, `${m.error} The original data is still on disk.`,
@@ -550,7 +598,8 @@ async function drawDetail(m) {
 
   const mine = shown, full = await call(path);
   if (!full || shown !== mine) return;
-  const media = player = h(m.video ? 'video' : 'audio', { src: `${path}/file/play`, preload: 'metadata', playsinline: '', poster: m.poster ? `${path}/file/poster` : null });
+  const media = player = h(m.video ? 'video' : 'audio', { preload: 'metadata', playsinline: '', poster: m.poster ? `${path}/file/poster` : null });
+  load(m);
   const canvas = h('canvas', { class: 'wave', role: 'slider', tabindex: '0', 'aria-label': 'Position', 'aria-valuemin': '0', 'aria-valuemax': String(Math.round(m.duration)) });
   const at = h('span', { class: 'at' }, clock(0));
   const toggle = () => media.paused ? media.play().catch(() => {}) : media.pause();
@@ -572,7 +621,7 @@ async function drawDetail(m) {
   media.onpause = () => { play.textContent = 'Play'; };
   media.onseeked = paint;
   media.onclick = toggle;
-  media.onerror = () => { if (media.getAttribute('src')) toast('This recording couldn’t be played.'); };
+  media.onerror = () => { if (media.getAttribute('src')) toast(media.dataset.file.startsWith('compressed') ? `${CANT_PLAY} Open it in Chrome or Edge, or convert it to MP4.` : 'This recording couldn’t be played.'); };
   canvas.onpointerdown = e => {
     const go = ev => { const r = canvas.getBoundingClientRect(); seek((ev.clientX - r.left) / r.width * m.duration); };
     canvas.setPointerCapture(e.pointerId);
@@ -601,15 +650,8 @@ async function drawDetail(m) {
     saveNotes();
     listMoments();
   };
-  const share = m.video && !m.media.endsWith('.mp4') && h('button', {
-    id: 'share', title: 'MP4 opens in every app, including QuickTime and phones',
-    onclick: async () => {
-      if (data.recordings.find(r => r.id === m.id)?.share) return download(m.id, 'share');
-      share.dataset.asked = '1';
-      await call(`${path}/share`, { method: 'POST' });
-      refresh();
-    },
-  });
+  const actions = h('div', { class: 'actions', id: 'actions' });
+  actions.always = [reveal, trash].filter(Boolean);
 
   $('#main').replaceChildren(...head, ...[
     m.recovered && h('p', { class: 'hint recovered' }, 'The recording window closed before you pressed stop. Everything up to that point was saved.'),
@@ -621,7 +663,7 @@ async function drawDetail(m) {
       h('span', { class: 'position' }, at, ` / ${clock(m.duration)}`),
       h('select', { 'aria-label': 'Speed', onchange: e => { media.playbackRate = +e.target.value; } }, [1, 1.25, 1.5, 2].map(x => h('option', { value: String(x) }, `${x}×`))),
       m.video && h('button', { onclick: () => media.requestFullscreen() }, 'Full screen'))),
-    h('div', { class: 'actions' }, h('button', { onclick: () => download(m.id, 'media') }, share && m.media.endsWith('.webm') ? 'Download WebM' : 'Download'), share, reveal, trash),
+    actions,
     h('div', { class: 'notes-head' }, h('label', { for: 'notes' }, 'Notes'), h('button', { class: 'quiet', onclick: mark }, 'Mark this moment')),
     moments, notes, h('section', { id: 'transcript', 'aria-label': 'Transcript' }),
   ].filter(Boolean));
@@ -631,11 +673,20 @@ async function drawDetail(m) {
   paint();
 }
 
-function confirmDelete(m) {
+const confirmDelete = m => confirm(`Delete “${m.title}”?`, `The recording and its notes are removed ${hosted ? '' : 'from this computer '}for good.`, 'Keep it', 'Delete');
+const CANT_PLAY = 'This browser can’t play compressed recordings.';
+const confirmCompress = m => confirm(`Compress “${m.title}”?`, [
+  'It will take up much less space, and look and sound nearly the same. Notes and transcript stay.',
+  `The original${m.share ? ' and the MP4 copy are' : ' is'} replaced and can’t be brought back. Download it first if you want to keep it.`,
+  document.createElement('video').canPlayType('video/webm; codecs="av01.0.08M.08, opus"') ? '' : `${CANT_PLAY} You would have to open it in Chrome or Edge, or convert it to MP4.`,
+].join(' ').trim(), 'Cancel', 'Compress');
+function confirm(question, text, no, yes) {
   const d = $('#confirm');
-  d.querySelector('h2').textContent = `Delete “${m.title}”?`;
-  d.querySelector('p').textContent = `The recording and its notes are removed ${hosted ? '' : 'from this computer '}for good.`;
-  d.querySelector('.danger').textContent = 'Delete';
+  d.querySelector('h2').textContent = question;
+  d.querySelector('p').textContent = text;
+  d.querySelector('[value=no]').textContent = no;
+  d.querySelector('[value=yes]').textContent = yes;
+  d.querySelector('[value=yes]').classList.toggle('danger', yes === 'Delete');
   d.returnValue = 'no';
   d.showModal();
   return new Promise(done => { d.onclose = () => done(d.returnValue === 'yes'); });

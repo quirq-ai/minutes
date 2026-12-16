@@ -6,6 +6,7 @@ Folder contents:
   media.*        the finished recording (or the untouched imported file)
   tracks.webm    calls only: left = your microphone, right = computer sound
   play.*         imports the browser can't play get a converted copy
+  compressed*    take the place of media.*, play.* and tracks.webm once a recording is compressed
   share.mp4      created on demand for sharing
   poster.jpg, peaks.json
 """

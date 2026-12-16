@@ -1,22 +1,28 @@
 """Turn raw captures into finished files. Runs as its own process:
 
-    python -m minutes.media save  <recording folder>
-    python -m minutes.media share <recording folder>
+    python -m minutes.media save     <recording folder>
+    python -m minutes.media share    <recording folder>
+    python -m minutes.media compress <recording folder>
 
 A damaged file can then never take the recorder down with it. Progress and the
 result are printed as JSON lines.
 """
+import errno
 import json
 import os
 import sys
+import time
 from fractions import Fraction
 from pathlib import Path
 
 import av
 import numpy as np
 
+from .work import cores
+
 RATE = 48000
 BUCKET = RATE // 20  # one waveform peak per 50 ms
+CLOCK = Fraction(1, 90000)  # for pictures
 # Files that hold sound or pictures themselves. FFmpeg also reads playlists, which name other files to
 # open, and those have no business among recordings that strangers add to a server.
 FORMATS = ("matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,asf,flv,mpeg,mpegts,mp3,wav,w64,ogg,flac,aac,ac3,eac3,aiff,caf,amr,wv,au")
@@ -26,8 +32,19 @@ PLAYABLE_VIDEO = {"h264", "vp8", "vp9", "av1"}
 PLAYABLE_AUDIO = {"aac", "mp3", "opus", "vorbis", "flac", "pcm_s16le", "pcm_s24le", "pcm_f32le"}
 
 
+WORTH = 0.8  # compressing has to bring a recording down to this, or it's left as it is
+ALREADY_SMALL = "This recording is already small. Compressing it wouldn’t save much, so it was left as it is."
+
+
 def say(**msg):
     print(json.dumps(msg), flush=True)
+
+
+def my_turn():
+    """Wait until the server says to go on."""
+    say(ready=True)
+    if not sys.stdin.readline():
+        sys.exit(1)  # the server is gone
 
 
 def open_media(path):
@@ -49,15 +66,31 @@ class Progress:
             say(progress=round(self.last, 2))
 
 
+class Squeeze(Progress):
+    """Progress of compressing. Every few seconds it also asks whether to go on, and sees if there's still a point."""
+
+    def __init__(self, seconds, file, most):
+        super().__init__(seconds * 1.25)  # reading the result back takes about a quarter as long
+        self.file, self.most, self.asked = file, most, 0
+
+    def at(self, seconds):
+        super().at(seconds)
+        if time.monotonic() - self.asked > 2:
+            if self.file.exists() and self.file.stat().st_size > self.most:
+                raise ValueError(ALREADY_SMALL)
+            my_turn()
+            self.asked = time.monotonic()
+
+
 class Audio:
-    """Decoded audio in, continuous timeline out: waveform peaks plus a mono mix.
+    """Decoded audio in, continuous timeline out: waveform peaks plus a mono mix, or both sides with mix=False.
 
     Gaps in the source (a paused stream, a laptop that slept) become silence so
     sound stays lined up with the picture and with timestamps in the notes.
     """
 
-    def __init__(self, split, encoder=None, out=None):
-        self.ch = 2 if split else 1
+    def __init__(self, split, encoder=None, out=None, mix=True):
+        self.ch, self.mix = 2 if split else 1, mix
         self.encoder, self.out = encoder, out
         self.resampler = av.AudioResampler(format="fltp", layout="stereo" if split else "mono", rate=RATE)
         self.written = 0
@@ -95,8 +128,8 @@ class Audio:
             self.peaks.append(np.abs(whole[:, :n * BUCKET]).reshape(self.ch, n, BUCKET).max(axis=2))
         self.rest = whole[:, n * BUCKET:]
         if self.encoder:
-            mono = np.ascontiguousarray(np.clip(data.sum(axis=0, keepdims=True), -1, 1))
-            frame = av.AudioFrame.from_ndarray(mono, format="fltp", layout="mono")
+            heard = np.ascontiguousarray(np.clip(data.sum(axis=0, keepdims=True) if self.mix else data, -1, 1))
+            frame = av.AudioFrame.from_ndarray(heard, format="fltp", layout="mono" if len(heard) == 1 else "stereo")
             frame.rate, frame.pts, frame.time_base = RATE, self.written, Fraction(1, RATE)
             self.out.mux(self.encoder.encode(frame))
         self.written += data.shape[1]
@@ -145,9 +178,9 @@ def decode(packet):
         return []
 
 
-def add_audio_encoder(out, name, bit_rate=96000):
+def add_audio_encoder(out, name, bit_rate=96000, layout="mono"):
     s = out.add_stream(name, rate=RATE)
-    s.codec_context.layout = "mono"
+    s.codec_context.layout = layout
     s.codec_context.bit_rate = bit_rate
     return s
 
@@ -230,22 +263,67 @@ def finish_import(folder, meta):
     return {"media": name, "play": play, "duration": length, "video": v is not None, **size}, audio
 
 
-def convert(source, target, progress=None, offset=0.0):
-    """Any audio or video -> H.264/AAC that opens everywhere."""
+def look(source):
+    """The first picture: its shape, its colours and which way up it goes."""
+    with open_media(source) as src:
+        v = real_video(src)
+        return next((f for p in packets(src, v) for f in decode(p)), None) if v else None
+
+
+def fitting(frame, turn, w, h, pixels):
+    """Steps that bring pictures of this frame's shape to the size and format wanted."""
+    graph = av.filter.Graph()
+    across, down = (frame.height, frame.width) if len(turn) == 1 else (frame.width, frame.height)
+    # A window with an odd size loses its last row or column. Scaling it by one would blur all of it.
+    fit = [("crop", f"{w}:{h}:0:0")] if (across // 2 * 2, down // 2 * 2) == (w, h) else [
+        ("scale", f"{w}:{h}:force_original_aspect_ratio=decrease"), ("pad", f"{w}:{h}:(ow-iw)/2:(oh-ih)/2")]
+    nodes = [graph.add_buffer(width=frame.width, height=frame.height, format=frame.format.name, time_base=CLOCK),
+             *(graph.add("transpose", t) if "clock" in t else graph.add(t) for t in turn), *(graph.add(*f) for f in fit),
+             graph.add("setsar", "1"), graph.add("format", pixels), graph.add("buffersink")]
+    graph.link_nodes(*nodes).configure()
+
+    def through(picture):
+        graph.push(picture)
+        return graph.pull()
+    return through
+
+
+def convert(source, target, progress=None, offset=0.0, small=None, voice=48000):
+    """Any audio or video -> H.264/AAC that opens everywhere, or with small=<how small> AV1/Opus that takes little space.
+
+    Returns how many pictures it wrote, and where the last picture and the sound end.
+    """
     tmp = target.with_name("converting-" + target.name)
-    clock = Fraction(1, 90000)
+    shot = look(source)
     with open_media(source) as src, \
-            av.open(str(tmp), "w", format="mp4", options={"movflags": "+faststart"}) as out:
+            av.open(str(tmp), "w", format="webm" if small else "mp4", options={} if small else {"movflags": "+faststart"}) as out:
         v, a = real_video(src), first(src, "audio")
         if v:
+            if shot is None:
+                raise ValueError("No picture could be read from this video.")
             v.codec_context.thread_type = "AUTO"
-            scale = min(1, 1920 / max(v.codec_context.width, v.codec_context.height))
-            w, h = (max(2, round(n * scale / 2) * 2) for n in (v.codec_context.width, v.codec_context.height))
-            out_v = out.add_stream("libx264", rate=30, options={"preset": "veryfast", "crf": "25"})
+            turn = {90: ("cclock",), -90: ("clock",), 180: ("hflip", "vflip"), -180: ("hflip", "vflip")}.get(shot.rotation, ())
+            across, down = (shot.height, shot.width) if len(turn) == 1 else (shot.width, shot.height)
+            scale = min(1, (2560 if small else 1920) / max(across, down))
+            w, h = (max(64 if small else 2, int(n * scale) // 2 * 2) for n in (across, down))
+            if small:
+                # Uses as many threads as there are cores to spare. Left to itself it takes over a gigabyte of memory.
+                options = {"preset": "8", "crf": str(small), "g": "240", "svtav1-params": f"lp={min(6, max(1, cores() // 2))}"}
+            else:
+                options = {"preset": "veryfast", "crf": "25"}
+            deep = small and shot.format.components[0].bits > 8  # HDR from phones
+            pixels = "yuv420p10le" if deep else "yuv420p"
+            out_v = out.add_stream("libsvtav1" if small else "libx264", rate=30, options=options)
             enc = out_v.codec_context
-            enc.width, enc.height, enc.pix_fmt, enc.time_base = w, h, "yuv420p", clock
-        audio = Audio(False, add_audio_encoder(out, "aac", 128000), out) if a else None
-        graph, shape, last = None, None, -1
+            enc.width, enc.height, enc.pix_fmt, enc.time_base = w, h, pixels, CLOCK
+            shot = fitting(shot, turn, w, h, pixels)(shot)  # what its colours mean has to be written down, or they shift
+            enc.color_range, enc.colorspace, enc.color_primaries, enc.color_trc = shot.color_range, shot.colorspace, shot.color_primaries, shot.color_trc
+        audio = None
+        if a:
+            both = bool(small) and a.codec_context.layout.nb_channels > 1
+            audio = Audio(both, add_audio_encoder(out, "libopus", voice * (1 + both), "stereo" if both else "mono") if small
+                          else add_audio_encoder(out, "aac", 128000), out, mix=False)
+        fit, shape, last, pictures = None, None, -1, 0
         for p in packets(src, v, a):
             for frame in decode(p):
                 if progress and frame.time is not None:
@@ -253,29 +331,40 @@ def convert(source, target, progress=None, offset=0.0):
                 if a is not None and p.stream.index == a.index:
                     audio.add(frame)
                     continue
-                pts = int((frame.time or 0) / clock)
+                pts = int((frame.time or 0) / CLOCK)
                 if pts <= last:
                     continue
                 last = pts
                 if shape != (frame.width, frame.height, frame.format.name):  # shared window was resized
                     shape = (frame.width, frame.height, frame.format.name)
-                    graph = av.filter.Graph()
-                    nodes = [graph.add_buffer(width=shape[0], height=shape[1], format=shape[2], time_base=clock),
-                             graph.add("scale", f"{w}:{h}:force_original_aspect_ratio=decrease"),
-                             graph.add("pad", f"{w}:{h}:(ow-iw)/2:(oh-ih)/2"),
-                             graph.add("setsar", "1"), graph.add("format", "yuv420p"),
-                             graph.add("buffersink")]
-                    graph.link_nodes(*nodes).configure()
-                frame.pts, frame.time_base = pts, clock
-                graph.push(frame)
-                ready = graph.pull()
-                ready.pts, ready.time_base, ready.pict_type = pts, clock, 0
+                    fit = fitting(frame, turn, w, h, pixels)
+                frame.pts, frame.time_base = pts, CLOCK
+                ready = fit(frame)
+                ready.pts, ready.time_base, ready.pict_type = pts, CLOCK, 0
                 out.mux(out_v.encode(ready))
+                pictures += 1
         if v:
             out.mux(out_v.encode(None))
-        if audio:
-            audio.finish()
+        heard = audio.finish() if audio else 0
     tmp.replace(target)
+    return pictures, max(0, float(last * CLOCK)), heard
+
+
+def read_back(path, pictures, seen, heard, progress=None, offset=0.0):
+    """Go through a finished file from start to end. What it replaces is only thrown away if nothing is missing."""
+    found, ends = 0, {"video": 0.0, "audio": 0.0}
+    with open_media(path) as src:
+        v = first(src, "video")
+        if v:
+            v.codec_context.thread_type = "AUTO"
+        for p in src.demux():
+            for frame in p.decode():
+                ends[p.stream.type] = max(ends[p.stream.type], frame.time or 0)
+                found += p.stream.type == "video"
+                if progress:
+                    progress.at(offset + frame.time / 4)
+    if found != pictures or abs(ends["video"] - seen) > 0.5 or abs(ends["audio"] - heard) > 0.5:
+        raise RuntimeError(f"{path.name}: {found} of {pictures} pictures, ends at {ends}, not {seen} and {heard}")
 
 
 def poster(path, target, duration):
@@ -316,19 +405,49 @@ def share(folder):
     return {"share": "share.mp4"}
 
 
+def compress(folder):
+    """Much smaller files to use instead of the originals. The server removes those once it has switched over."""
+    meta = json.loads((folder / "meta.json").read_text("utf-8"))
+    sides = folder / (meta.get("tracks") or "tracks.webm")
+    needed = {folder / meta["media"], folder / meta["play"], *([sides] if meta["split"] and sides.exists() else [])}
+    before = sum(f.stat().st_size for f in needed)
+    made, made_sides = folder / "compressed.webm", folder / "compressed-tracks.webm"
+    result = {"media": made.name, "play": made.name}
+    progress = Squeeze(meta["duration"], folder / ("converting-" + made.name), before * WORTH)
+    # Screens hold still and have sharp edges, which AV1 is very good at. Moving pictures need more.
+    ends = convert(folder / meta["media"], made, progress, small=42 if meta["kind"] in ("call", "screen") else 35)
+    if max(ends[1:]) < meta["duration"] - 2:
+        raise ValueError("Part of this recording can’t be read, so it was left as it is.")
+    read_back(made, *ends, progress, meta["duration"])
+    after = made.stat().st_size
+    if sides in needed:
+        ends = convert(sides, made_sides, small=1, voice=32000)  # only for transcripts, which come out the same
+        read_back(made_sides, *ends)
+        after += made_sides.stat().st_size
+        result["tracks"] = made_sides.name
+    if after > before * WORTH:
+        raise ValueError(ALREADY_SMALL)
+    shape = look(made)
+    copy = folder / (meta.get("share") or "share.mp4")
+    return {**result, "size": made.stat().st_size, "width": shape.width, "height": shape.height, "share": None,
+            "compressed": {"from": before + (copy.stat().st_size if copy.exists() else 0), "to": after}}
+
+
 if __name__ == "__main__":
     av.logging.set_level(av.logging.PANIC)
     if sys.platform == "linux" and os.environ.get("MINUTES_HOSTED") == "1":
         import resource  # a file made to use up all the memory ends this process, not the server
         resource.setrlimit(resource.RLIMIT_DATA, (5 << 29, 5 << 29))
     try:
-        say(result={"save": save, "share": share}[sys.argv[1]](Path(sys.argv[2])))
+        say(result={"save": save, "share": share, "compress": compress}[sys.argv[1]](Path(sys.argv[2])))
     except Exception as e:
         print(repr(e), file=sys.stderr)
         if isinstance(e, MemoryError):
             say(error="This file needs more memory than there is.")
+        elif getattr(e, "errno", None) == errno.ENOSPC:
+            say(error="The disk is full.")
         elif isinstance(e, av.FFmpegError):
             say(error="This file is damaged, or isn’t audio or video.")
-        else:
-            say(error=str(e) if isinstance(e, ValueError) else "Something went wrong while saving.")
+        elif isinstance(e, ValueError):
+            say(error=str(e))
         sys.exit(1)

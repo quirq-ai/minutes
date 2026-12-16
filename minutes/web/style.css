@@ -187,6 +187,7 @@ button.go:hover:not(:disabled) { background: var(--ink); opacity: .88; }
 .notes { min-height: 92px; }
 .actions { margin-top: 8px; }
 .actions .danger { margin-left: auto; }
+.actions .hint { flex-basis: 100%; }
 
 #drop { position: fixed; inset: 0; display: grid; place-items: center; background: color-mix(in srgb, var(--bg) 88%, transparent); pointer-events: none; z-index: 5; }
 #drop p { padding: 40px 60px; border: 2px dashed var(--you); border-radius: 16px; font-size: 20px; font-weight: 600; }

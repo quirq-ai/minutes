@@ -8,6 +8,19 @@ from pathlib import Path
 HOME = Path(__file__).resolve().parent.parent
 
 
+def cores(limits=Path("/sys/fs/cgroup")):
+    """Processor cores this may use. Containers are often allowed fewer than the machine has."""
+    n = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    for names in (["cpu.max"], ["cpu/cpu.cfs_quota_us", "cpu/cpu.cfs_period_us"]):  # newer and older Linux
+        try:
+            quota, period = " ".join((limits / name).read_text() for name in names).split()
+            if int(quota) > 0:
+                return min(n, max(1, round(int(quota) / int(period))))
+        except (OSError, ValueError):  # not that kind, or no limit
+            pass
+    return n
+
+
 def start(module, *args, log, answers=False):
     """Run minutes.<module>. It prints JSON lines; with answers=True it can also be written to."""
     win = sys.platform == "win32"

@@ -268,6 +268,23 @@ async def share(request):
     return JSONResponse(view(store.get(m["id"])))
 
 
+async def compress(request):
+    """Make a recording's files much smaller. Only its owner can, as it can't be undone."""
+    m = find(request)
+    if request.method == "DELETE":
+        await run_in_threadpool(jobs.stop_compressing, m["id"])
+        return JSONResponse(view(store.get(m["id"])))
+    if m["status"] != "ready":
+        raise HTTPException(409, "This recording is still being saved.")
+    if not m["video"] or m.get("compressed"):
+        raise HTTPException(409, "There is nothing to compress in this recording.")
+    # Until the small files are known to be whole, they sit beside the originals.
+    if shutil.disk_usage(store.root).free - NEEDS_FREE < m["size"] / 2:
+        raise HTTPException(507, f"Compressing needs about {m['size'] / 2 / MB:,.0f} MB of free space while it works. Free up some space first.")
+    jobs.compress(m["id"])
+    return JSONResponse(view(store.get(m["id"])))
+
+
 async def transcript(request):
     path = store.folder(find(request)["id"]) / "transcript.json"
     if not path.exists():
@@ -352,9 +369,9 @@ def create_app(data, people=None):
     hosted, accounts = people is not None, people
     checked.clear()
     store = Store(data)
-    jobs = Jobs(store)
+    jobs = Jobs(store, hosted)
     transcripts = Transcripts(store, jobs, data, hosted)
-    jobs.before_save, jobs.after_save = transcripts.stop, transcripts.saved
+    jobs.before_save, jobs.after_save, jobs.in_use = transcripts.stop, transcripts.saved, transcripts.steps.__contains__
     one = "/api/recordings/{rid}"
     app = Starlette(routes=[
         Route("/", index),
@@ -373,6 +390,7 @@ def create_app(data, people=None):
         Route(one + "/abandon", abandon, methods=["POST"]),
         Route(one + "/retry", retry, methods=["POST"]),
         Route(one + "/share", share, methods=["POST"]),
+        Route(one + "/compress", compress, methods=["POST", "DELETE"]),
         Route(one + "/transcript", transcript),
         Route(one + "/transcript", transcribe, methods=["POST"]),
         Route(one + "/transcript", stop_transcribing, methods=["DELETE"]),

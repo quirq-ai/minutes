@@ -71,6 +71,21 @@ pip install ctranslate2 transformers torch
 ct2-transformers-converter --model Oriserve/Whisper-Hindi2Hinglish-Apex --quantization float16 --output_dir data/models/hinglish --copy_files tokenizer.json preprocessor_config.json
 ```
 
+## Compress a video
+
+Choose **Compress** on a recording with video. It takes up much less space afterwards, and looks and sounds nearly the same.
+
+| | Before | After | Took |
+|---|---|---|---|
+| A 98-minute recording of a screen, with a call | 570 MB | 134 MB | 3 minutes on a fast desktop |
+
+- Recordings of screens shrink most, usually to about a quarter. Camera video and added files shrink less.
+- **The original is replaced and can't be brought back.** Download it first if you want to keep it. It's only removed once the smaller version has been read back from start to end. If something goes wrong, or little would be saved, the recording stays as it was.
+- Notes and transcript stay. You can still transcribe it again, or convert it to MP4.
+- Videos larger than 2560 pixels, such as 4K, are made that size.
+- On your own computer it waits while anything is being recorded.
+- The result is AV1 video, which Chrome and Edge play on any computer. Safari only plays it on newer Macs and iPhones. Convert it to MP4 for those.
+
 ## What happens to your recordings
 
 - Sound and picture are written to disk every second while you record.
@@ -86,6 +101,7 @@ Everything is in the `data` folder, one folder per recording, as ordinary files:
 | `tracks.webm` | Calls and screens: left is you, right is the computer |
 | `transcript.txt` / `transcript.json` | The transcript, for reading and for other programs |
 | `share.mp4` | Appears if you choose *Convert to MP4* |
+| `compressed.webm` / `compressed-tracks.webm` | Take the place of the recording and its tracks if you choose *Compress* |
 | `meta.json` | Title, date and notes |
 
 To keep recordings elsewhere, set `MINUTES_DATA` to a folder, or start with `--data <folder>`. Back up or move that folder and you have everything. Speech models go in its `models` folder, or wherever `MINUTES_MODELS` points.
@@ -105,7 +121,7 @@ The `Dockerfile` runs Minutes for use from anywhere, by as many people as you li
 - It listens on port 3000, `/healthz` says whether it's up, and it needs HTTPS in front: browsers only record on secure pages.
 - One processor core and 2 GB of memory are enough for recording and the *Light* speech model.
 
-**Who can sign up** is decided in Clerk, and by default that's anyone. To keep it to people you know, turn on an allowlist or invitations there. Part of the disk is always kept free for you, people take turns with saving and transcribing, and recordings over four hours aren't transcribed.
+**Who can sign up** is decided in Clerk, and by default that's anyone. To keep it to people you know, turn on an allowlist or invitations there. Part of the disk is always kept free for you, people take turns with saving, transcribing and compressing, and recordings over four hours aren't transcribed. On one core, compressing takes about half as long as the recording, and it gives up after three hours.
 
 **Clerk's test keys** work at any address but are limited to 100 people. Its live keys need a domain of your own. You can start with test keys and switch later: people are recognised by their verified email address and keep their recordings.
 
@@ -125,7 +141,7 @@ Python with Starlette and PyAV, and plain JavaScript with no build step.
 |---|---|
 | `minutes/web/recorder.js` | Captures in the browser and sends pieces every second |
 | `minutes/store.py` | Writes them to disk |
-| `minutes/media.py` | Turns a capture into finished files, in its own process |
+| `minutes/media.py` | Turns a capture into finished files, converts and compresses them, in its own process |
 | `minutes/listen.py` | Turns speech into text, in its own process |
 | `minutes/transcripts.py` | Speech models, and the queue of recordings to transcribe |
 | `minutes/access.py`, `minutes/accounts.py` | Decide who gets in. The second is only for servers, and talks to Clerk |
